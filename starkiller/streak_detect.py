@@ -242,7 +242,7 @@ def profile_consistency(work, dist, along, valid, width, sigma, n_segments=8, re
 
 
 def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15.0, min_width=1.5,
-                 grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, min_chord=40, short_sigma=10.0,
+                 grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, max_ridge_scatter=0.55, min_chord=40, short_sigma=10.0,
                  highpass_size=25, max_streaks=20, mask=None, cube=None, n_bands=4,
                  n_segments=8, parallel_sigma=4.5, min_lit=0.85, max_uneven=0.6, max_step=0.7, max_jump=1.5, rejected=None,
                  verbose=False):
@@ -472,6 +472,14 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             # a satellite is about equally bright all the way across the field; a
             # line through a galaxy core or along a diffraction spike is not
             along = (xx - x0)*np.cos(ar) + (yy - y0)*np.sin(ar)
+            if 'profile' not in entry: entry['profile'] = profile_consistency(work, dist, along, valid, width, sigma, n_segments)
+            # everywhere, not only along the slicers: the ridge of a satellite is about
+            # the same height all the way along. The disc of an edge-on galaxy and a
+            # diffraction spike peak in the middle and fade (height scatter above
+            # ~0.6, against under 0.3 for 95% of real streaks), or wander off the line
+            pa = entry['profile']
+            entry['ridge_ok'] = not (pa and pa['n'] >= 6 and (pa['amp_scatter'] > max_ridge_scatter or (pa['amp_scatter'] > 0.35 and pa['centre_rms'] > 1.0)))
+            keep &= entry['ridge_ok']
             onl = (np.abs(dist) <= max(width/2, 1.5)) & valid
             entry['unevenness'] = 0.0
             if onl.sum() >= 8*n_segments:
@@ -576,6 +584,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 elif on_axis and not axis_ok: why = 'profile changes along a slicer direction'
                 elif entry.get('edge_fraction', 0) > 0.5: why = 'runs along the edge of the field'
                 elif snr < nsigma or (med_snr <= 0.5*nsigma and entry.get('lit_fraction', 0) >= min_lit): why = 'not along whole line'
+                elif not entry.get('ridge_ok', True): why = 'brightness changes along the line'
                 elif entry.get('trimmed_snr', np.inf) <= 0.7*nsigma: why = 'carried by a bright patch'
                 elif entry.get('lit_fraction', 1) < min_lit: why = 'only part of line lit'
                 elif entry.get('unevenness', 0) > max_uneven: why = 'patchy along the line'
