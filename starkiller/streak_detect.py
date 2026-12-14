@@ -579,7 +579,8 @@ def saturated_bands(img, level=0.97, min_length=100, min_elong=4.0, edge=12):
     `min_length` pixels), at least `min_elong` times longer than wide, and
     straight (they fill their own length x width box), and that run off the
     field at both ends (within `edge` pixels of its outline), which a
-    saturated galaxy disc does not. Returns a list of
+    saturated galaxy disc does not, and that do not lie along the outline
+    itself (a bright rim on the field). Returns a list of
     dicts like find_streaks: angle (deg), m, c (y = m x + c), width, length,
     snr (NaN: the brightness is unknown once saturated).
     """
@@ -593,6 +594,7 @@ def saturated_bands(img, level=0.97, min_length=100, min_elong=4.0, edge=12):
         if length < min_length or length < min_elong*width or np.ptp(across) + 1 > 2.0*width + 3: continue
         ends = [(int(round(xm + t*ux)), int(round(ym + t*uy))) for t in (along.min(), along.max())]
         if any(0 <= ex < nx and 0 <= ey < ny and inside[ey, ex] for ex, ey in ends): continue      # an end well inside the field: not a crossing streak
+        if np.mean(inside[y, x]) < 0.5: continue                                                   # most of it within `edge` pixels of the outline: the bright rim of the field, not a streak
         if abs(ux) < 1e-6: ux = 1e-6
         m = uy/ux; out.append(dict(angle=float(np.degrees(np.arctan(m))), m=float(m), c=float(ym - m*xm), width=float(width), length=float(length), snr=np.nan, lit_fraction=1.0, unevenness=0.0, reason='saturated band'))
     return out

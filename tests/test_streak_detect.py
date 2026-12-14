@@ -118,3 +118,12 @@ def test_east_west_streak_kept_and_seam_rejected_by_profile():
     cs = [f['c'] for f in found if abs(f['angle']) < 1]
     assert any(abs(c - 150) < 2 for c in cs)
     assert not any(abs(c - 60) < 2 for c in cs)
+
+
+def test_saturated_rim_of_field_ignored():
+    from starkiller.streak_detect import saturated_bands
+    img = _rotated_field(12.0) + 0.1; valid = np.isfinite(img)
+    from scipy.ndimage import binary_erosion
+    rim = valid & ~binary_erosion(valid, iterations=3); y, x = np.mgrid[:300, :300]
+    img[rim & (x < 150) & (y > 80) & (y < 220)] = 1.0                              # one edge of the field is saturated
+    assert saturated_bands(img) == []
