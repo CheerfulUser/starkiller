@@ -210,13 +210,10 @@ class cube_simulator():
             Array of fluxes for each spectral dimension in the data cube.
         """
         if kill_stars:
-            for i in range(len(flux)):
-                seed = self.seeds[i]
-                self.sim += seed[np.newaxis,:,:] * flux[i][:,np.newaxis,np.newaxis]
+            # seeds: (n_src, ny, nx), flux: (n_src, n_lam) → sim: (n_lam, ny, nx)
+            self.sim += np.einsum('iyx,il->lyx', self.seeds, flux)
         if self.satellite is not None:
-            for i in range(len(self.satellite_seeds)):
-                seed = self.satellite_seeds[i]
-                self.sim += seed[np.newaxis,:,:] * self.satellite.sat_fluxes[i][:,np.newaxis,np.newaxis]
+            self.sim += np.einsum('iyx,il->lyx', self.satellite_seeds, self.satellite.sat_fluxes)
 
     def make_weights(self,weights):
         """

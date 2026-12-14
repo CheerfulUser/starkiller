@@ -297,17 +297,13 @@ class starkiller_image():
 		"""
 		if self.fuzzy:
 			m,med,std = sigma_clipped_stats(self.image)
-			labeled, nr_objects = label(self.image > med + sig_size*std) 
+			labeled, nr_objects = label(self.image > med + sig_size*std)
 
-			obj_size = []
-			obj_counts = []
-			for i in range(nr_objects):
-				obj_size += [np.sum(labeled==i)]
-				lab = (labeled==i) * 1.
-				lab[lab==0] = np.nan
-				obj_counts += [np.nanmean(lab * self.image)]
-			obj_size = np.array(obj_size)
-			obj_counts = np.array(obj_counts)
+			flat_lab = labeled.ravel()
+			obj_size = np.bincount(flat_lab, minlength=nr_objects)
+			safe_image = np.where(np.isfinite(self.image), self.image, 0.0)
+			obj_counts = np.bincount(flat_lab, weights=safe_image.ravel(), minlength=nr_objects)
+			obj_counts = np.where(obj_size > 0, obj_counts / obj_size, 0.0)
 
 			m, med, std = sigma_clipped_stats(obj_size)
 			ind = obj_size > med
@@ -341,11 +337,8 @@ class starkiller_image():
 		"""
 		Find sources in the image using the cluster algorithm. 
 		"""
-		labeled, nr_objects = label(self.bright_mask > 0) 
-		obj_size = []
-		for i in range(nr_objects):
-			obj_size += [np.sum(labeled==i)]
-		obj_size = np.array(obj_size)
+		labeled, nr_objects = label(self.bright_mask > 0)
+		obj_size = np.bincount(labeled.ravel(), minlength=nr_objects)
 		image_size = self.image.shape[0] * self.image.shape[1]
 		m,med, std = sigma_clipped_stats(obj_size)
 		ind = obj_size > med
@@ -659,6 +652,9 @@ class starkiller_image():
 		#self._isolate_cals()
 
 		ind = self.cat.containment.values[self.cat.cal_source.values > 0] > data_containment_lim
+		if (self.psf_preference == 'scint') & (sum(ind) >= 1):
+			# fit the along-trail brightness profile shared by the calibration stars
+			self.psf.fit_trail_weights(self.cal_cuts[ind])
 		if (sum(ind) >= 2):# | (self._force_flux_correction):
 			#cuts = deepcopy(self.cal_cuts[ind])
 			#cuts[cuts == 0] = np.nan

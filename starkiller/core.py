@@ -73,7 +73,8 @@ class starkiller():
 				 psf_profile='gaussian',wcs_correction=True,psf_align=True,
 				 psf_preference='data',plot=True,run=True,verbose=True,numcores=5,rerun_cal=False,
 				 calc_psf_only=False,flux_correction=True,wavelength_sol='air',
-				 show_specs=False,fuzzy=False,background=False,satellite=False,sat_sigma:float=3.0,kill_stars=True,force_flux_correction=False):
+				 show_specs=False,fuzzy=False,background=False,satellite=False,sat_sigma:float=3.0,kill_stars=True,force_flux_correction=False,
+				 detector_background='edges'):
 		"""
 		Deploys the starkiller! Applying starkiller to an IFU data cube will determine the specral types of all sources, model the scene, and subtract the scene from the data.
 
@@ -125,6 +126,11 @@ class starkiller():
 			Option to show the spectra of the sources, default is False.
 		fuzzy : boolean
 			Option to search for an extended fuzzy source such as a nebula or galaxy and create a relevant mask
+		detector_background : str
+			Remove the background offsets between MUSE channels and slicer stacks before anything else.
+			'edges' is safe with extended sources, 'median' is lower noise but only for mostly blank fields.
+			'edges' is the default; None leaves the cube untouched. Cubes without the pattern (combined or
+			rotated exposures, other instruments) are detected and left unchanged.
 		background : boolean
 			Option to turn off the background subtraction step. If False the background is set to 0
 		satellite : boolean
@@ -175,6 +181,7 @@ class starkiller():
 		self._psf_align = psf_align
 		self.__download_cat = get_catalog
 		self._background = background
+		self._detector_background = detector_background
 		self._kill_stars = kill_stars
 
 		if (key_filter is None) & (catalog is None):
@@ -234,6 +241,19 @@ class starkiller():
 		_,_,self.lam = self.wcs.all_pix2world(0,0,np.arange(0,len(self.cube)),0)
 
 		self.lam *= 1e10 # convert to Angst
+
+		self.detector_blocks = None
+		if (self._detector_background is not None) and ('MUSE' in str(self.header0.get('INSTRUME',''))):
+			from .detector_bkg import correct_cube
+			posang = self.header0.get('ESO INS DROT POSANG',0.0)
+			pixscale = abs(self.header1.get('CD2_2',0.2/3600))*3600
+			self.cube, info = correct_cube(self.cube,posang=posang,pixscale=pixscale,
+										   method=self._detector_background)
+			self.detector_bkg_info = info
+			if info['applied']:
+				self.detector_blocks = info['labels']
+			if self.verbose:
+				print(f"Detector block background: explained {info['explained']:.2f}, applied {info['applied']}")
 
 		self.image = np.nanmean(self.cube,axis=0)
 		self.white = np.nansum(self.cube,axis=0)
@@ -391,11 +411,8 @@ class starkiller():
 		"""
 		Find sources in the image using the cluster algorithm. 
 		"""
-		labeled, nr_objects = label(self.bright_mask > 0) 
-		obj_size = []
-		for i in range(nr_objects):
-			obj_size += [np.sum(labeled==i)]
-		obj_size = np.array(obj_size)
+		labeled, nr_objects = label(self.bright_mask > 0)
+		obj_size = np.bincount(labeled.ravel(), minlength=nr_objects)
 		image_size = self.image.shape[0] * self.image.shape[1]
 		targs = np.where((obj_size > image_size*1e-3) & (obj_size<image_size*0.1))[0]
 		#good = []
@@ -468,16 +485,12 @@ class starkiller():
 			Minimum size of the fuzzy mask in units of the image size, default is 0.4.
 		"""
 		if self._fuzzy_field:
-			labeled, nr_objects = label(self.image> np.nanmedian(self.image)) 
-			obj_size = []
-			obj_counts = []
-			for i in range(nr_objects):
-				obj_size += [np.sum(labeled==i)]
-				lab = (labeled==i) * 1.
-				lab[lab==0] = np.nan
-				obj_counts += [np.nanmean(lab * self.image)]
-			obj_size = np.array(obj_size)
-			obj_counts = np.array(obj_counts)
+			labeled, nr_objects = label(self.image> np.nanmedian(self.image))
+			flat_lab = labeled.ravel()
+			obj_size = np.bincount(flat_lab, minlength=nr_objects)
+			safe_image = np.where(np.isfinite(self.image), self.image, 0.0)
+			obj_counts = np.bincount(flat_lab, weights=safe_image.ravel(), minlength=nr_objects)
+			obj_counts = np.where(obj_size > 0, obj_counts / obj_size, 0.0)
 
 			pixels = self.cube.shape[1] * self.cube.shape[2]
 			big = (obj_size / pixels) > size_lim
@@ -561,11 +574,8 @@ class starkiller():
 		#if self.verbose:
 		#	print('WCS shift: ',res.x)
 		#self.wcs_shift = res.x
-		labeled, nr_objects = label(self.bright_mask > 0) 
-		obj_size = []
-		for i in range(nr_objects):
-			obj_size += [np.sum(labeled==i)]
-		obj_size = np.array(obj_size)
+		labeled, nr_objects = label(self.bright_mask > 0)
+		obj_size = np.bincount(labeled.ravel(), minlength=nr_objects)
 		targs = np.where((obj_size > 100) & (obj_size<1e4))[0]
 		ims = []
 		for i in range(len(targs)):
@@ -951,6 +961,9 @@ class starkiller():
 		self._isolate_cals()
 
 		ind = self.cat.containment.values[self.cat.cal_source.values > 0] > data_containment_lim
+		if (self.psf_preference == 'scint') & (sum(ind) >= 1):
+			# fit the along-trail brightness profile shared by the calibration stars
+			self.psf.fit_trail_weights(self.cal_cuts[ind])
 		if (sum(ind) >= 2) | (self._force_flux_correction):
 			#cuts = deepcopy(self.cal_cuts[ind])
 			#cuts[cuts == 0] = np.nan
@@ -1044,29 +1057,23 @@ class starkiller():
 		sources[np.arange(0,len(y)),y,x] = 1
 		sources = signal.fftconvolve(sources,np.array([self.psf.longpsf]),mode='same')
 
-		isolated = []
-		cont = []
-		for i in range(len(x)):
-			mask_overlap = (source_mask[0] + source_mask) == 2
-			mask_overlap[0] = 0
-			psf_overlap = np.nansum(sources * mask_overlap,axis=(1,2)) > overlap_lim
+		# overlap_matrix[i,j] = flux of source j's PSF inside source i's mask footprint
+		# shape: (n_src, n_src); diagonal is self-overlap, set to 0
+		overlap_matrix = np.tensordot(source_mask.astype(float), sources, axes=([1,2],[1,2]))
+		np.fill_diagonal(overlap_matrix, 0)
+		psf_overlap_matrix = overlap_matrix > overlap_lim  # (n_src, n_src)
 
-			mag_ind = m[i] - m > dmag
-			
-			im = deepcopy(self.image)
-			im[np.isfinite(im)] = 1
-			# Check if the source is mostly contained in the image
-			c = np.nansum(im * sources[i])
-			cont += [c]
-			if (mag_ind & psf_overlap).any():
-				isolated += [False]
-			else:
-				if c > containment:
-					isolated += [True]
-				else:
-					isolated += [False]
+		# mag_ind[i,j] = True when source j is brighter than source i by > dmag
+		mag_diff = m[:, np.newaxis] - m[np.newaxis, :]    # (n_src, n_src)
+		mag_ind_matrix = mag_diff > dmag
 
-		isolated = np.array(isolated)
+		# isolated[i] = no brighter source overlaps with source i's footprint
+		isolated = ~np.any(mag_ind_matrix & psf_overlap_matrix, axis=1)
+
+		im_finite = np.where(np.isfinite(self.image), 1.0, np.nan)
+		cont = list(np.nansum(im_finite[np.newaxis] * sources, axis=(1, 2)))
+
+		isolated[np.array(cont) <= containment] = False
 		isolated[m > self.cal_maglim] = False
 		indo = deepcopy(ind)
 		indo[ind] = isolated
@@ -1307,7 +1314,11 @@ class starkiller():
 		if self._search_satellite:
 			if self.verbose:
 				print('Checking for satellites')
-			self.satellite = sat_killer(self.cube,self.psf,num_cores=self.numcores,wavelength=self.lam, sat_sigma = self._sat_sigma, savename=self.savepath)
+			self.satellite = sat_killer(self.cube,self.psf,num_cores=self.numcores,wavelength=self.lam, sat_sigma = self._sat_sigma, savename=self.savepath,
+										scint_psf=(self.psf_preference == 'scint'),
+										fit_profile=(self.psf_preference == 'scint'),
+										block_labels=self.detector_blocks,
+										grid_angle=(self.header0.get('ESO INS DROT POSANG',None) if 'MUSE' in str(self.header0.get('INSTRUME','')) else None))
 			if self.plot:
 				self.satellite.plot_lines()
 			if self.satellite.sat_num == 0:
@@ -1608,6 +1619,12 @@ class starkiller():
 			self._load_cube()
 			if self._kill_stars:
 				self._get_cat(self.__download_cat)
+				if (self.cat is None) or (len(self.cat) < 2):
+					# nothing to anchor the WCS, PSF or flux calibration on
+					print('!!! Fewer than 2 catalogue sources in the field: skipping the star model !!!')
+					self._kill_stars = False
+					self.cat = None
+			if self._kill_stars:
 				#self._estimate_trail_angle(trail)
 				#self._find_sources_DAO()
 				self._find_fuzzy_mask()

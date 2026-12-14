@@ -34,48 +34,53 @@ from tqdm.notebook import trange, tqdm
 import os
 package_directory = os.path.dirname(os.path.abspath(__file__)) + '/'
 
-def get_gaia_region(ra,dec,size=0.4, magnitude_limit = 21):
+def get_gaia_region(ra,dec,size=0.4, magnitude_limit = 21, release='gaiadr4',
+                    tap_url='https://gea.esac.esa.int/tap-server/tap/sync'):
     """
-    Get the coordinates and mag of all gaia sources in the field of view from the I/355/gaiadr3 catalog on Vizier.
+    Get the coordinates and mag of all Gaia sources in the field of view,
+    queried directly from the ESA Gaia archive.
 
     Parameters:
     ----------
         ra : float
-            RA of the search area
+            RA of the search area in degrees
         dec : float 
-            Dec of the search field
+            Dec of the search field in degrees
         size : float
-            Area of the cone search in arcsec
+            Radius of the cone search in arcsec
         magnitude_limit : float
             cutoff for Gaia sources
+        release : str
+            Gaia archive schema to query, e.g. 'gaiadr4' or 'gaiadr3'.
+        tap_url : str
+            Synchronous TAP endpoint of the Gaia archive.
     
     Returns:
     --------
     result : pandas dataframe
-        Dataframe containing the results of the Vizier query. 
+        Dataframe containing the results of the query. Positions are at the
+        catalogue reference epoch (``ref_epoch``); proper motions are included
+        but not applied.
     """
-    c1 = SkyCoord(ra, dec, unit='deg')
-    Vizier.ROW_LIMIT = -1
+    import requests
+    from io import StringIO
+    ra = float(np.atleast_1d(ra)[0]); dec = float(np.atleast_1d(dec)[0])
+    query = (f"SELECT source_id, ra, dec, ref_epoch, parallax, pmra, pmdec, "
+             f"phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag "
+             f"FROM {release}.gaia_source "
+             f"WHERE 1=CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra},{dec},{size/3600})) "
+             f"AND phot_g_mean_mag < {magnitude_limit}")
+    response = requests.post(tap_url,data={'REQUEST':'doQuery','LANG':'ADQL',
+                                           'FORMAT':'csv','QUERY':query},timeout=120)
+    response.raise_for_status()
+    result = pd.read_csv(StringIO(response.text))
 
-    result = Vizier.query_region(c1, catalog=["I/355/gaiadr3"],
-                                     radius=Angle(size, "arcsec"),column_filters={'Gmag':f'<{magnitude_limit}'})
+    if len(result) == 0:
+        raise ValueError('Either no sources were found in the query region '
+                         'or the Gaia archive is unavailable')
 
-    keys = ['objID','RAJ2000','DEJ2000','e_RAJ2000','e_DEJ2000','gmag','e_gmag','gKmag','e_gKmag','rmag',
-            'e_rmag','rKmag','e_rKmag','imag','e_imag','iKmag','e_iKmag','zmag','e_zmag','zKmag','e_zKmag',
-            'ymag','e_ymag','yKmag','e_yKmag','tmag','gaiaid','gaiamag','gaiadist','gaiadist_u','gaiadist_l',
-            'row','col']
-
-
-    no_targets_found_message = ValueError('Either no sources were found in the query region '
-                                          'or Vizier is unavailable')
-    if result is None:
-        raise no_targets_found_message
-    elif len(result) == 0:
-        raise no_targets_found_message
-
-
-    result = result['I/355/gaiadr3'].to_pandas()
-    result = result.rename(columns={'RA_ICRS':'ra','DE_ICRS':'dec','Gmag':'G_mag','Source':'id'})
+    result = result.rename(columns={'phot_g_mean_mag':'G_mag','source_id':'id',
+                                    'phot_bp_mean_mag':'BP_mag','phot_rp_mean_mag':'RP_mag'})
     result['G_filt'] = 'GAIA/GAIA3.G'
     result['G_mag'] += 0.118 # Correct Gaia G from Vega to AB magnitude system
 
@@ -431,17 +436,11 @@ def psf_spec(cube,psf,data_psf=None,fitpos=True,pos_bound=None):
     
     
     #flux,res = zip(*Parallel(n_jobs=num_cores)(delayed(psf.psf_flux)(image) for image in cube))
-    flux = []
-    res = []
     #psf.data_psf = data_psf
-    for image in cube:
-        f,r = psf.psf_flux(image)
-        flux += [f]
-        res += [r]
-    
+    # one PSF render and one linear solve for every wavelength slice
+    flux, residual = psf.psf_flux_cube(cube)
     flux = np.array(flux)
     flux[flux<0] = 0
-    residual = np.array(res)
     xoff = np.nanmedian(np.array(xoff)); yoff = np.nanmedian(np.array(yoff))
     return flux,residual, xoff, yoff
 
@@ -466,12 +465,26 @@ def cube_cutout(cube,cat,x_length,y_length):
         Array of shape (n_sources, n_wavelengths, 2*y_length+1, 2*x_length+1)
         containing the cutout sub-cubes for each source.
     """
-    cuts = []
-    for i in range(len(cube)):
-        cut,good = get_star_cuts(x_length,y_length,cube[i],cat)
-        cuts += [cut]
-    cuts = np.array(cuts)
-    cuts = np.swapaxes(cuts,0,1)
+    cube = np.asarray(cube)
+    try:
+        x = np.atleast_1d(cat['xint'].values).astype(int)
+        y = np.atleast_1d(cat['yint'].values).astype(int)
+    except AttributeError:
+        x = np.array([int(cat['xint'])])
+        y = np.array([int(cat['yint'])])
+    x_length = int(x_length); y_length = int(y_length)
+    nl, ny, nx = cube.shape
+    dtype = cube.dtype if np.issubdtype(cube.dtype, np.floating) else float
+    # Copy only the part of each stamp that overlaps the cube; the rest stays
+    # NaN. Padding the whole cube first costs many times its size in memory
+    # when the stamp is as large as the image, as it is for a satellite streak.
+    cuts = np.full((len(x), nl, 2*y_length+1, 2*x_length+1), np.nan, dtype=dtype)
+    for i in range(len(x)):
+        y0 = y[i] - y_length; x0 = x[i] - x_length
+        ya = max(y0, 0); yb = min(y0 + 2*y_length + 1, ny)
+        xa = max(x0, 0); xb = min(x0 + 2*x_length + 1, nx)
+        if (yb > ya) and (xb > xa):
+            cuts[i, :, ya-y0:yb-y0, xa-x0:xb-x0] = cube[:, ya:yb, xa:xb]
     return cuts
 
 
@@ -514,7 +527,6 @@ def get_specs(cat,cube,x_length,y_length,psf,lam,num_cores,data_psf=None,fitpos=
     #num_cores = multiprocessing.cpu_count() - 3
     specs = []
     residual = []
-    sub_cube = deepcopy(cube) #?  Why does this copy exist???
     flux, res, xoff, yoff = zip(*Parallel(n_jobs=num_cores,verbose=0)(delayed(psf_spec)(cut,psf,data_psf,fitpos) for cut in cuts))
     #flux = np.zeros(len(cuts)); res = np.zeros(len(cuts))
     #xoff = np.zeros(len(cuts)); yoff = np.zeros(len(cuts))
@@ -656,18 +668,15 @@ def downsample_spec(spec,target_lam):
     step = np.min(diff)/10
     lam_grid = np.arange(target_lam[0],target_lam[-1]+step,step)
     int_f = spec.sample(lam_grid)
-    flux = np.zeros_like(target_lam)
 
-    for i in range(len(diff)):
-        low = target_lam[i] - diff[i]*2
-        high = target_lam[i] + diff[i]*2
-        ind = (lam_grid >= low) & (lam_grid <= high)
-        #l = lam_grid[ind]
-        #f = int_f[ind]
-        #flux[i] = np.trapz(f, x=l)
-        flux[i] = np.nanmedian(int_f[ind])
-    #flux[0] = int_f[0]; flux[-1] = int_f[-1]
-    #flux = savgol_filter(flux,101,1)
+    lows = target_lam - diff * 2
+    highs = target_lam + diff * 2
+    lo_idx = np.searchsorted(lam_grid, lows, side='left')
+    hi_idx = np.searchsorted(lam_grid, highs, side='right')
+
+    flux = np.array([np.nanmedian(int_f[lo_idx[i]:hi_idx[i]])
+                     if hi_idx[i] > lo_idx[i] else np.nan
+                     for i in range(len(target_lam))])
     return flux
 
 def _spec_compare(mod_files,lam,flux):
@@ -1067,7 +1076,7 @@ def _has_len(obj):
 
 def _create_model_grid(model,e,Rv=3.1):
     """Apply a single E(B-V) extinction value to a model spectrum and return the median-normalised result."""
-    ext = S.ArraySpectrum(model.wave, 
+    ext = S.ArraySpectrum(model.wave,
                         apply(fitzpatrick99(model.wave.astype('double'),e*Rv,Rv),
                               model.flux),name=model.name + ' ebv=' + str(e))
     ext = S.ArraySpectrum(wave=ext.wave,
@@ -1076,25 +1085,39 @@ def _create_model_grid(model,e,Rv=3.1):
 
 
 def _model_grid(model_file,target_lam=None,max_ext=4,num_cores=1):
-    """Load a model spectrum from file and build a grid of extinction-reddened, normalised versions."""
-    extinctions = np.arange(0,max_ext,0.01)
-    extinctions = np.round(extinctions,3)
+    """Load a model spectrum and build a vectorised extinction grid.
+
+    Returns a tuple ``(name, flux_grid, extinctions)`` where ``flux_grid`` has
+    shape ``(n_extinctions, n_wavelengths)`` and every row is median-normalised.
+    The base extinction curve is computed once and scaled, avoiding ``n_ext``
+    separate ``fitzpatrick99`` calls.
+    """
+    Rv = 3.1
+    extinctions = np.round(np.arange(0, max_ext, 0.01), 3)
     name = model_file.split('/')[-1].split('.dat')[0]
     model = at.Table.read(model_file, format='ascii')
     if '_a' in name:
         name = name.split('_a')[0]
-    model = S.ArraySpectrum(wave=model['wave'].value,#lam_vac2air(model['wave'].value),
-                            flux=model['flux'].value,fluxunits='flam',name=name)
+    model_spec = S.ArraySpectrum(wave=model['wave'].value,
+                                 flux=model['flux'].value,fluxunits='flam',name=name)
     if target_lam is not None:
-        model = S.ArraySpectrum(wave=target_lam,#lam_vac2air(model['wave'].value),
-                                flux=downsample_spec(model,target_lam),fluxunits='flam',name=name)
-    if num_cores == 1:
-        exts = []
-        for i in range(len(extinctions)):
-            exts += [_create_model_grid(model,extinctions[i])]
-    else:
-        exts = Parallel(n_jobs=num_cores)(delayed(_create_model_grid)(model,extinctions[i]) for i in range(len(extinctions)))
-    return exts
+        model_spec = S.ArraySpectrum(wave=target_lam,
+                                     flux=downsample_spec(model_spec,target_lam),
+                                     fluxunits='flam',name=name)
+
+    wave = model_spec.wave.astype('double')
+    flux = model_spec.flux
+
+    # Compute extinction curve once at unit A_V, then scale by E(B-V)*Rv
+    f99_base = fitzpatrick99(wave, Rv, Rv)                              # shape (n_lam,)
+    log_factors = -0.4 * extinctions[:, np.newaxis] * f99_base[np.newaxis, :]
+    flux_grid = flux[np.newaxis, :] * 10**log_factors                  # (n_ext, n_lam)
+    medians = np.nanmedian(flux_grid, axis=1, keepdims=True)
+    medians[medians == 0] = 1.0
+    flux_grid /= medians
+
+    return name, flux_grid, extinctions
+
 
 def _calc_cor(spec,model_fluxes,num_cores=-1):
     """Compute Pearson correlation coefficients between a spectrum and each row of a model flux array."""
@@ -1102,7 +1125,33 @@ def _calc_cor(spec,model_fluxes,num_cores=-1):
     coeff = np.array([pearsonr(spec.flux[finite],m[finite])[0] for m in model_fluxes])
     coeff[coeff<0] = 0
     coeff[~np.isfinite(coeff)] = 0
-    return coeff#[:,0]
+    return coeff
+
+
+def _calc_cor_fast(obs_flux, model_fluxes):
+    """Vectorised Pearson correlation between one spectrum and a 2-D model flux array.
+
+    Parameters
+    ----------
+    obs_flux : numpy ndarray, shape (n_lam,)
+        Already finite-masked observed flux.
+    model_fluxes : numpy ndarray, shape (n_models, n_lam)
+        Model flux rows, same wavelength coverage as obs_flux.
+
+    Returns
+    -------
+    cors : numpy ndarray, shape (n_models,)
+        Correlation coefficients, negative values clipped to 0.
+    """
+    obs_c = obs_flux - obs_flux.mean()
+    model_c = model_fluxes - model_fluxes.mean(axis=1, keepdims=True)
+    num = model_c @ obs_c
+    denom = np.sqrt((model_c**2).sum(axis=1)) * np.sqrt((obs_c**2).sum())
+    cors = np.where(denom > 0, num / denom, 0.0)
+    cors[~np.isfinite(cors)] = 0.0
+    cors[cors < 0] = 0.0
+    return cors
+
 
 def _refactoring(model):
     """Extract the flux array and E(B-V) value from a named model spectrum object."""
@@ -1116,15 +1165,15 @@ def _parallel_match(spec,model_flux):
     cors = _calc_cor(spec,model_flux)
     ind = np.argmax(cors)
     cor = cors[ind]
-    return cor, ind 
+    return cor, ind
 
 def _match_obs_to_model(obs_spec,model_files,mags,pbs,num_cores=-1):
     """
     Match observed spectra to the best-fitting model from a list of model files.
 
-    Builds an extinction grid for every model file, finds the best match for each
-    observed spectrum by Pearson correlation, then normalises the matched model to
-    the observed photometry.
+    Builds a vectorised extinction grid for every model file (one ``fitzpatrick99``
+    call per model instead of one per E(B-V) step), assembles a single flux matrix,
+    and finds the best match for each spectrum via a vectorised Pearson correlation.
 
     Parameters
     ----------
@@ -1156,18 +1205,35 @@ def _match_obs_to_model(obs_spec,model_files,mags,pbs,num_cores=-1):
     for i in range(len(obs_spec)):
         obs_spec[i] = _smooth_spec(obs_spec[i])
 
-    model_grid = Parallel(n_jobs=num_cores)(delayed(_model_grid)(model_files[i],target_lam=obs_spec[0].wave) for i in range(len(model_files)))
-    model_grid = np.array(model_grid).flatten()
-    model_flux, model_ebv = zip(*[_refactoring(m) for m in model_grid])
-    model_flux = np.array(model_flux); model_ebv = np.array(model_ebv)
-    cor, ind = zip(*Parallel(n_jobs=num_cores)(delayed(_parallel_match)(spec, model_flux) for spec in obs_spec))
-    cor = np.array(cor); ind = np.array(ind)
-    model_spec = model_grid[ind]
-    ebv = model_ebv[ind]
-    for i in range(len(model_spec)):
-        model_spec[i] = my_norm(model_spec[i],pbs,mags[i],name=model_spec[i].name)
+    target_lam = obs_spec[0].wave
 
-    return model_spec, cor, ebv
+    # Build extinction grids in parallel; each returns (name, flux_grid, extinctions)
+    grid_results = Parallel(n_jobs=num_cores)(
+        delayed(_model_grid)(f, target_lam=target_lam) for f in model_files)
+
+    # Flatten into one large flux matrix and matching metadata arrays
+    all_flux = np.concatenate([r[1] for r in grid_results], axis=0)   # (total_n_ext, n_lam)
+    all_ebv  = np.concatenate([r[2] for r in grid_results], axis=0)   # (total_n_ext,)
+    all_names = [f"{r[0]} ebv={e}" for r in grid_results for e in r[2]]
+
+    model_spec_out = []
+    cor_out = []
+    ebv_out = []
+
+    for i, spec in enumerate(obs_spec):
+        finite = np.isfinite(spec.flux)
+        cors = _calc_cor_fast(spec.flux[finite], all_flux[:, finite])
+        best = int(np.argmax(cors))
+        cor_out.append(float(cors[best]))
+        ebv_out.append(float(all_ebv[best]))
+
+        best_name = all_names[best]
+        best_model = S.ArraySpectrum(wave=target_lam, flux=all_flux[best],
+                                     fluxunits='flam', name=best_name)
+        best_model = my_norm(best_model, pbs, mags[i], name=best_name)
+        model_spec_out.append(best_model)
+
+    return np.array(model_spec_out), np.array(cor_out), np.array(ebv_out)
     
 
 def calc_redshift(spec):

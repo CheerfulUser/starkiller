@@ -23,7 +23,9 @@ from scipy.optimize import curve_fit
 
 class sat_killer():
     def __init__(self,cube,psf,wavelength=None,sat_thickness=17,sat_sigma=3.0,
-                 savename=None,y_close=5,angle_close=2,dist_close=10,num_cores=5,run=True):
+                 savename=None,y_close=5,angle_close=2,dist_close=10,num_cores=5,run=True,scint_psf=False,fit_profile=False,
+                 block_labels=None,mask_sources=True,detector='radon',detect_sigma=6.0,grid_angle=None,
+                 time_series=True,series_length=None,check_length=None,shared_floor=True,chromatic_psf=True):
         """
         Initialise the satellite detection pipeline and optionally run it immediately.
 
@@ -55,7 +57,69 @@ class sat_killer():
         run : bool, optional
             If True, the full detection pipeline runs automatically on construction.
             Default is True.
+        scint_psf : bool, optional
+            If True, fit the brightness profile along each streak instead of
+            assuming a uniform streak. Default is False.
+        fit_profile : bool, optional
+            If True, fit the cross-track profile of each streak from the
+            streak itself, allowing for the defocus of a nearby satellite,
+            instead of using the width from ``opt_streak_params``.
+            Default is False.
+        detector : {'radon', 'hough'}, optional
+            'radon' (default) searches every line through the white-light
+            image with a Radon transform (``streak_detect``); it finds faint
+            and multiple streaks and rejects detector seams, field edges and
+            lines through galaxies. 'hough' is the original threshold, edge
+            and Hough transform search.
+        time_series : bool, optional
+            Also extract the light curve of every streak at each wavelength
+            (``self.sat_series``), in addition to the full-streak spectrum
+            (``self.sat_fluxes``). Position along the streak is time; the
+            light curve is solved through the PSF blurring along the track
+            (``create_psf.fit_light_curve``).
+        series_length : float, optional
+            Spacing of the light-curve nodes in pixels (default a third of
+            the PSF FWHM).
+        check_length : float, optional
+            Length in pixels of the sections used to check each streak for
+            brightness and colour changes (``self.sat_variability``).
+            Defaults to three PSF widths or 12.5 pixels, whichever is longer;
+            12.5 pixels is one MUSE IFU channel, so the channel-to-channel
+            calibration pattern averages out within a section.
+        chromatic_psf : bool
+            Let the streak PSF width follow wavelength when extracting the
+            spectrum (measured from the streak itself). A single width biases
+            the spectrum by several percent from blue to red, because seeing
+            is sharper in the red. ``self.sat_width_trends`` holds the result.
+        shared_floor : bool
+            With three or more testable streaks in one cube, use the
+            section-to-section scatter they share as the calibration floor of
+            the variability check instead of the default 4% (2% in colour).
+        grid_angle : float, optional
+            Orientation of the detector segments in the image in degrees (for
+            MUSE the rotator position angle), used by the 'radon' detector to
+            recognise seams between segments.
+        detect_sigma : float, optional
+            Detection threshold for the 'radon' detector, in units of the
+            noise on a line. Default 6.
+        block_labels : 2d int array, optional
+            Detector block map of the field (see ``detector_bkg.find_blocks``).
+            If given, the streak photometry fits a separate background level
+            for every block the streak crosses. Default is None.
         """
+        self.scint_psf = scint_psf
+        self.fit_profile = fit_profile
+        self.block_labels = block_labels
+        self.mask_sources = mask_sources
+        self.detector = detector
+        self.grid_angle = grid_angle
+        self.time_series = time_series
+        self.series_length = series_length
+        self.check_length = check_length
+        self.shared_floor = shared_floor
+        self.chromatic_psf = chromatic_psf
+        self.detect_sigma = detect_sigma
+        self.streak_info = []
         self.cube = cube
         self.star_psf = psf
         self.thickness = sat_thickness #TODO ble thinks this should be dynamically set. Maybe with the PSF thickness
@@ -444,6 +508,11 @@ class sat_killer():
         self.lengths = np.array(lengths)
         self.angles = np.array(angles)
         self.cut_dims = (np.array(cut_dims) * 1.5).astype(int) #! divide by 2, multiply by 1.5??? (ble)
+        # a near horizontal or vertical streak spans almost nothing in one
+        # axis, so keep room for the full width of the streak and some sky
+        widths = np.atleast_1d(getattr(self,'streak_widths',[]))
+        min_half = int(max(30, 8*np.nanmax(widths))) if len(widths) > 0 else 30
+        self.cut_dims = np.maximum(self.cut_dims, min_half)
         
         # print("centers:",self.centers)
 
@@ -470,8 +539,6 @@ class sat_killer():
         if thickness is None:
             thickness = self.thickness
         # create a black image with the same size as the input image
-        mask = np.zeros_like(self.image)
-
         # loop through the consolidated lines
         sat_mask = []
         for c in self.streak_coef:
@@ -480,7 +547,9 @@ class sat_killer():
             ind = (yy > 0) & (yy < self.image.shape[0])
             yy = yy[ind]; xx = xx[ind]
             
-            tmp = cv2.line(mask, (int(xx[0]), int(yy[0])), (int(xx[-1]), int(yy[-1])), (255, 255, 255), thickness=thickness)
+            # a fresh array per streak, otherwise every mask is the union of them all
+            mask = np.zeros(self.image.shape,dtype=np.uint8)
+            tmp = cv2.line(mask, (int(xx[0]), int(yy[0])), (int(xx[-1]), int(yy[-1])), 255, thickness=thickness)
             tmp[tmp > 0] = 1
             sat_mask += [tmp]
 
@@ -488,7 +557,7 @@ class sat_killer():
         # You can use this mask to extract the pixels that belong to the lines
         sat_mask = np.array(sat_mask).astype(int)
         if len(sat_mask) == 0:
-            sat_mask = mask
+            sat_mask = np.zeros(self.image.shape,dtype=int)
         
         self.mask = sat_mask
 
@@ -526,63 +595,228 @@ class sat_killer():
         
             
             
+    def _streak_model(self,i):
+        """Full-frame image of streak ``i`` with unit flux, at its fitted position."""
+        psf = self.sat_psfs[i]
+        psf.generate_line_psf(shiftx=psf.source_x,shifty=psf.source_y)
+        stamp = psf.longpsf.copy()
+        psf.generate_line_psf()
+        ny,nx = self.cube.shape[1:]
+        hx = int(self.cut_dims[i,0]); hy = int(self.cut_dims[i,1])
+        x0 = int(self.satcat['xint'].values[i]) - hx; y0 = int(self.satcat['yint'].values[i]) - hy
+        model = np.zeros((ny,nx))
+        xa = max(x0,0); xb = min(x0+stamp.shape[1],nx); ya = max(y0,0); yb = min(y0+stamp.shape[0],ny)
+        model[ya:yb,xa:xb] = stamp[ya-y0:yb-y0,xa-x0:xb-x0]
+        return model
+
+    def _source_mask(self,white,psf,nsigma=5.0,max_frac=0.3,min_excess=0.25):
+        """
+        Flag compact sources (stars, galaxy cores, cosmic rays) in a streak
+        stamp so they do not enter the streak fits.
+
+        The streak is modelled without reference to the PSF as a running
+        median of its brightness along the track times its median cross
+        profile. Pixels well above that model, or above the sky away from the
+        streak, are flagged and grown by the streak width. Slow changes in
+        brightness along the streak follow the running median and are kept;
+        anything as compact as a point source is flagged, which includes a
+        flash shorter than a few FWHM.
+
+        Returns a boolean image, True where a pixel should be ignored.
+        """
+        from scipy.ndimage import median_filter, binary_dilation
+        white = np.asarray(white,dtype=float)
+        yy,xx = np.indices(white.shape)
+        angr = np.radians(psf.angle)
+        dx = xx + 0.5 - psf.centx; dy = yy + 0.5 - psf.centy
+        u = dx*np.cos(angr) + dy*np.sin(angr)
+        v = -dx*np.sin(angr) + dy*np.cos(angr)
+        sig = max(float(psf.stddev),1.0)
+        hw = max(4*sig,8.0)
+        fin = np.isfinite(white)
+        on = (np.abs(v) <= hw) & fin
+        off = (np.abs(v) > hw) & fin
+        flag = np.zeros(white.shape,dtype=bool)
+        if (on.sum() < 50) | (off.sum() < 50):
+            return flag
+        bkg = np.nanmedian(white[off])
+        d = white - bkg
+        ub = np.round(u - np.nanmin(u[on])).astype(int)
+        nu = ub[on].max() + 1
+        ub = np.clip(ub,0,nu-1)
+        core = on & (np.abs(v) <= 2.5*sig + 1)
+        cnt = np.bincount(ub[core],minlength=nu)
+        T = np.bincount(ub[core],weights=d[core],minlength=nu)/np.maximum(cnt,1)
+        ok = cnt > 0
+        if ok.sum() < 10:
+            return flag
+        T = np.interp(np.arange(nu),np.arange(nu)[ok],T[ok])
+        win = int(max(6*2.355*sig,25)) | 1
+        Tm = median_filter(T,size=min(win,(nu//2)*2+1),mode='nearest')
+        Tm = np.where(Tm > 0,Tm,np.nan)
+        # median cross profile in half-pixel bins, interpolated between bins
+        nv = int(4*hw) + 2
+        vb = np.clip(np.round((v + hw)*2).astype(int),0,nv-1)
+        ratio = d/Tm[ub]
+        g = np.full(nv,np.nan)
+        for k in np.unique(vb[on]):
+            r = ratio[on & (vb == k)]
+            if np.isfinite(r).sum() > 3:
+                g[k] = np.nanmedian(r)
+        okg = np.isfinite(g)
+        if okg.sum() < 5:
+            return flag
+        gv = np.interp((v + hw)*2,np.arange(nv)[okg],g[okg])
+        # compare with the brightest the streak gets nearby, so the places
+        # where it enters and leaves the image are not flagged
+        from scipy.ndimage import maximum_filter
+        Tpk = maximum_filter(np.nan_to_num(Tm),size=win,mode='nearest')
+        peak = Tpk[ub]*np.nanmax(g[okg])
+        model = np.nan_to_num(Tm[ub]*gv)
+        R = d - np.where(on,model,0.0)
+        mad = lambda x: 1.4826*np.nanmedian(np.abs(x - np.nanmedian(x)))
+        s_on = max(mad(R[on]),1e-300); s_off = max(mad(R[off]),1e-300)
+        # on the streak the excess must also be a real fraction of the streak
+        # itself, so imperfections of this simple model are not flagged
+        flag = (on & (R > nsigma*s_on) & (R > min_excess*peak)) | (off & (R > nsigma*s_off))
+        # where the streak is cut by the edge of the data its profile is incomplete
+        partial = cnt < 0.7*np.median(cnt[ok])
+        flag &= ~(on & partial[ub])
+        flag = binary_dilation(flag,iterations=int(np.ceil(2*sig)))
+        if flag[on].mean() > max_frac:
+            # more than a point source or two: the model is not a good guide here
+            print('!!! source mask covers %.0f%% of the streak, not applied !!!' % (100*flag[on].mean()))
+            return np.zeros(white.shape,dtype=bool)
+        return flag
+
     def _fit_spec(self):
-        """Fit the satellite PSF to each wavelength slice of the datacube and store the resulting flux spectra in ``self.sat_fluxes``."""
-        sat_fluxes = []
-        self.satcat['x'] = 0; self.satcat['y'] = 0
-        self.satcat['xoff'] = 0; self.satcat['yoff'] = 0;
-        for i in range(self.sat_num):
-            cut = cube_cutout(self.cube,self.satcat.iloc[i],self.cut_dims[i,0],self.cut_dims[i,1])[0] #! still at 3/4 lenght 
+        """
+        Fit the satellite PSF to each wavelength slice of the datacube and store the resulting flux spectra in ``self.sat_fluxes``.
 
-            # medIm = np.nanmedian(self.cube, axis=0)
+        With more than one streak the fit is repeated once with the other
+        streaks' models subtracted, so streaks that overlap or run close
+        together do not bias each other.
+        """
+        self.satcat['x'] = 0.0; self.satcat['y'] = 0.0
+        self.satcat['xoff'] = 0.0; self.satcat['yoff'] = 0.0
+        sat_fluxes = [None]*self.sat_num
+        sat_series = [None]*self.sat_num
+        sat_sections = [None]*self.sat_num
+        width_trends = [None]*self.sat_num
+        self.source_masks = [None]*self.sat_num
+        models = [None]*self.sat_num
+        passes = 2 if self.sat_num > 1 else 1
+        for n in range(passes):
+            for i in range(self.sat_num):
+                cube = self.cube
+                if n > 0:
+                    # remove the other streaks as fitted so far
+                    cube = self.cube - sum(models[j][np.newaxis]*sat_fluxes[j][:,np.newaxis,np.newaxis]
+                                           for j in range(self.sat_num) if j != i)
+                cut = cube_cutout(cube,self.satcat.iloc[i],self.cut_dims[i,0],self.cut_dims[i,1])[0]
+                psf = self.sat_psfs[i]
 
-            # vmin = np.nanpercentile(medIm, 1).round(2) 
-            # vmax = np.nanpercentile(medIm, 99).round(2)
-            # medIm[medIm>=vmax] = vmax
-            # medIm[medIm<=vmin] = vmin
+                if n == 0:
+                    psf.sat_psf_from_opt_params(self.optParams[i])
+                if self.mask_sources:
+                    # stars under or beside the streak would otherwise be taken
+                    # as satellite light, so leave them out of every fit
+                    smask = self._source_mask(np.nanmedian(cut,axis=0),psf)
+                    self.source_masks[i] = smask
+                    if smask.any():
+                        cut = np.where(smask[np.newaxis],np.nan,cut)
+                if self.fit_profile or self.scint_psf:
+                    white = np.nanmedian(cut,axis=0)
+                if self.fit_profile:
+                    # satellites are out of focus, so take the cross profile from the streak
+                    psf.fit_cross_profile(white)
+                    # follow the streak where it wanders off a straight line,
+                    # then refit the width, which the wander had inflated
+                    if psf.fit_wander(white) is not None:
+                        psf.fit_cross_profile(white,angle_bound=0)
+                    # then take the PSF itself from the streak: its profile across
+                    # the track is the PSF summed along the direction of motion
+                    try:
+                        psf.fit_empirical_psf(white)
+                    except ValueError:
+                        pass
+                if self.scint_psf:
+                    # satellites vary smoothly (range, phase, glints) so penalise curvature
+                    off = [[psf.source_x,psf.source_y]]
+                    psf.fit_trail_weights(white,prior='smooth',offsets=off)
 
-            # fig, ax = plt.subplots()
-            # ax.imshow(medIm, origin="lower")
+                xoff = psf.source_x; yoff = psf.source_y
 
+                labcut = None
+                if self.block_labels is not None:
+                    labcut = cube_cutout(self.block_labels[np.newaxis].astype(float),self.satcat.iloc[i],
+                                         self.cut_dims[i,0],self.cut_dims[i,1])[0][0]
+                    labcut = np.where(np.isfinite(labcut),labcut,-1).astype(int)
+                wscale = None
+                if self.chromatic_psf and (n == passes-1):
+                    # seeing is sharper in the red: let the PSF width follow wavelength
+                    psf.source_x = xoff; psf.source_y = yoff
+                    wscale = psf.fit_width_trend(cut,self.wavelength)
+                    psf.source_x = xoff; psf.source_y = yoff
+                    width_trends[i] = psf.width_trend
+                flux,res = psf.psf_flux_cube(cut,labels=labcut,width_scale=wscale)
+                sat_fluxes[i] = np.array(flux)
+                if self.time_series and (n == passes-1):
+                    psf.source_x = xoff; psf.source_y = yoff
+                    ser = dict(psf.fit_light_curve(cut,node_spacing=self.series_length,labels=labcut))
+                    for key in ('model','residual'):
+                        ser.pop(key,None)
+                    # node positions in image pixel coordinates (pixel centres at integers)
+                    ser['x'] = ser['x'] - 0.5 + int(self.satcat['xint'].values[i]) - int(self.cut_dims[i,0])
+                    ser['y'] = ser['y'] - 0.5 + int(self.satcat['yint'].values[i]) - int(self.cut_dims[i,1])
+                    sat_series[i] = ser
+                    # sections a few PSF widths long, for the variability check
+                    psf.source_x = xoff; psf.source_y = yoff
+                    seclen = self.check_length if self.check_length is not None else max(3*psf.fwhm(),12.5)
+                    sec = dict(psf.psf_flux_series(cut,segment_length=seclen,labels=labcut))
+                    sec.pop('model',None)
+                    sec['x'] = sec['x'] - 0.5 + int(self.satcat['xint'].values[i]) - int(self.cut_dims[i,0])
+                    sec['y'] = sec['y'] - 0.5 + int(self.satcat['yint'].values[i]) - int(self.cut_dims[i,1])
+                    sat_sections[i] = sec
+                psf.source_x = xoff; psf.source_y = yoff
+                if passes > 1:
+                    models[i] = self._streak_model(i)
 
-            # medIm = self.image
-
-
-            #* ble inpainting to get a background to remove
-            # imMasked = np.where(self.mask[0],np.nan,self.image)
-            # from skimage.restoration import inpaint
-            # imFixed = inpaint.inpaint_biharmonic(imMasked, self.mask[0])
-            # bkgRemImCube = np.array([self.image-imFixed])
-            # fig, ax = plt.subplots()
-            # ax.imshow(bkgRemImCube[0], origin="lower")
-            # fig.savefig(f"{self.savename}bkgRemIm.png")
-            # cut = cube_cutout(bkgRemImCube,self.satcat.iloc[i],self.cut_dims[i,0],self.cut_dims[i,1])[0]
-            #! oversubtracts, or breaks everything. 
-            # imMasked = np.where(self.mask[0],np.nan,medIm)
-            # from skimage.restoration import inpaint
-            # imFixed = inpaint.inpaint_biharmonic(imMasked, self.mask[0])
-            # bkgRemImCube = np.array([medIm-imFixed])
-
-
-            psf = self.sat_psfs[i]
-            
-            #!no longer fitting psf.
-            # psf.fit_psf(np.nanmedian(cut, axis=0), limx=2, limy=2)
-            # psf.fit_pos(np.nanmean(cut,axis=0),range=5)
-
-            #* doing this instead.
-            psf.sat_psf_from_opt_params(self.optParams[i])
-
-            xoff = psf.source_x; yoff = psf.source_y
-
-            flux,res = zip(*Parallel(n_jobs=self.num_cores)(delayed(psf.psf_flux)(image) for image in cut))
-            sat_fluxes += [np.array(flux)]
-            
-            self.satcat['x'].iloc[i] = self.satcat['xint'].values[i] + xoff
-            self.satcat['y'].iloc[i] = self.satcat['yint'].values[i] + yoff
-            self.satcat['xoff'] = xoff
-            self.satcat['yoff'] = yoff
+                self.satcat.loc[self.satcat.index[i],'x'] = self.satcat['xint'].values[i] + xoff
+                self.satcat.loc[self.satcat.index[i],'y'] = self.satcat['yint'].values[i] + yoff
+                self.satcat.loc[self.satcat.index[i],'xoff'] = xoff
+                self.satcat.loc[self.satcat.index[i],'yoff'] = yoff
         self.sat_fluxes = np.array(sat_fluxes) #* 1e-20
+        # time series: light curve of each streak at each wavelength
+        self.sat_series = sat_series
+        self.sat_sections = sat_sections
+        self.sat_width_trends = width_trends
+        # automatic check for brightness and colour changes along each streak
+        from .streak_variability import check_variability, measure_floor, section_contamination
+        white = np.nanmedian(self.cube,axis=0)
+        noise = 1.4826*np.nanmedian(np.abs(white - np.nanmedian(white)))
+        contrast = [None]*self.sat_num
+        for i,sec in enumerate(sat_sections):
+            if sec is not None and noise > 0:
+                ok = np.isfinite(sec['x']) & np.isfinite(sec['y'])
+                xi = np.clip(np.round(sec['x'][ok]).astype(int),0,white.shape[1]-1)
+                yi = np.clip(np.round(sec['y'][ok]).astype(int),0,white.shape[0]-1)
+                contrast[i] = float(np.nanmedian(white[yi,xi] - np.nanmedian(white))/noise)
+        self.sat_contrast = contrast
+        # light under each section that is not the streak (stars, galaxies)
+        for sec in sat_sections:
+            if sec is not None:
+                sec['contamination'] = section_contamination(self.cube,sec['x'],sec['y'],sec['position'],self.wavelength)
+        check = lambda **kw: [check_variability(sec,self.wavelength,contrast=contrast[i],**kw) if sec is not None else None
+                              for i,sec in enumerate(sat_sections)]
+        self.sat_variability = check()
+        # with three or more testable streaks, the scatter they share is the instrument's
+        self.variability_floor = measure_floor(self.sat_variability) if self.shared_floor else None
+        if self.variability_floor is not None:
+            self.sat_variability = check(floor=self.variability_floor[0],colour_floor=self.variability_floor[1])
+        for i,v in enumerate(self.sat_variability):
+            if v is not None:
+                print('Streak %d: %s' % (i+1, v['summary']))
 
     def spatial_specs(self,spacing=2,plot=True):
         """
@@ -1132,6 +1366,25 @@ class sat_killer():
             Nothing, but sets many self. variable as it goes, importantly self.streak_coef (2,n ndarray[Floats]) and self.satellite (bool)
         """
         
+        if self.detector == 'radon':
+            # test every line through the image directly; far more sensitive
+            # than thresholding pixels, and it separates parallel streaks itself
+            from .streak_detect import find_streaks, streak_coefficients
+            img = getattr(self,'unaltered_image',self.image)
+            cube = self.cube if (self.cube is not None and np.ndim(self.cube) == 3) else None
+            self.streak_info = find_streaks(img,nsigma=self.detect_sigma,cube=cube,grid_angle=self.grid_angle)
+            self.streak_coef = streak_coefficients(self.streak_info)
+            self.lines = []
+            if len(self.streak_coef) > 0:
+                self.opt_streak_params()
+                self._find_center()
+                if len(self.streak_coef) > 0:
+                    self.make_mask()
+                    self.plot_lines()
+                    if self.savename is not None:
+                        plt.savefig(self.savename)
+            self._detected()
+            return
         self._set_threshold(threshold)
         self._dilate()
         self._edges()
@@ -1254,3 +1507,6 @@ class sat_killer():
             save = np.array([self.wavelength,self.sat_fluxes[i]]).T
             # np.save(savepath + f'sat_{i+1}.png',save) #* Doesn't need the .png on the end
             np.save(savepath + f'sat_{i+1}',save) 
+            ser = getattr(self,'sat_series',[None]*len(self.sat_fluxes))[i]
+            if ser is not None:
+                np.savez(savepath + f'sat_{i+1}_series',wavelength=self.wavelength,**ser)
