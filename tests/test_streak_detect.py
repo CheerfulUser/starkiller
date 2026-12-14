@@ -127,3 +127,16 @@ def test_saturated_rim_of_field_ignored():
     rim = valid & ~binary_erosion(valid, iterations=3); y, x = np.mgrid[:300, :300]
     img[rim & (x < 150) & (y > 80) & (y < 220)] = 1.0                              # one edge of the field is saturated
     assert saturated_bands(img) == []
+
+
+def test_streak_that_stops_inside_the_field_is_kept_and_a_disc_is_not():
+    """A streak that ends part way across (exposure ended, or the object went into shadow) is kept;
+    an edge-on galaxy disc, bright in the middle and fading both ways, is not."""
+    rng = np.random.default_rng(5); n = 240; y, x = np.mgrid[:n, :n].astype(float)
+    img = rng.normal(0, 1, (n, n)); m = 0.3
+    d = (y - m*x - 60)/np.hypot(m, 1); img += 6.0*np.exp(-0.5*(d/1.7)**2)*(x < 150)                # streak from the left edge to x = 150
+    d2 = (y + 0.5*x - 280)/np.hypot(0.5, 1); t = (x - 120)/np.hypot(0.5, 1)
+    img += 12.0*np.exp(-0.5*(d2/2.5)**2)*np.exp(-0.5*(t/35.0)**2)                                  # disc
+    found = find_streaks(img)
+    assert any(abs(f['m'] - m) < 0.03 and abs(f['c'] - 60) < 3 and f.get('partial') for f in found)
+    assert not any(abs(f['m'] + 0.5) < 0.05 for f in found)

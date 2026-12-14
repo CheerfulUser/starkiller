@@ -145,13 +145,38 @@ def compact_sources(work, sigma, nsigma=5.0, max_extent=40, grow=1.0, min_grow=2
     otherwise look like a faint streak.
     """
     from scipy.ndimage import label, find_objects, binary_dilation
-    lab, n = label(np.nan_to_num(work) > nsigma*sigma)
+    w0 = np.nan_to_num(work)
+    lab, n = label(w0 > nsigma*sigma)
     out = np.zeros(work.shape, dtype=bool)
     ny, nx = work.shape
+    # a streak whose ridge is close to the threshold shows up as a row of
+    # small separate regions, each of which looks like a faint star. At half
+    # the threshold they join up: regions that sit inside a long, thin
+    # lower-level region and are no brighter than the rest of it are pieces
+    # of a streak, not sources
+    low, _ = label(w0 > 0.5*nsigma*sigma, structure=np.ones((3, 3)))
+    thin = {}
+    for j, ls in enumerate(find_objects(low), start=1):
+        if max(ls[0].stop - ls[0].start, ls[1].stop - ls[1].start) < max_extent: continue
+        yy, xx = np.nonzero(low[ls] == j)
+        xm, ym = xx.mean(), yy.mean()
+        ev, vec = np.linalg.eigh(np.cov(np.vstack([xx - xm, yy - ym])) + np.eye(2)/12)
+        if ev[1] > (2*elong)**2*ev[0]:
+            ux, uy = vec[:, 1]; perp = -(xx - xm)*uy + (yy - ym)*ux
+            # level of the ridge, its axis, and its half width (median, so a star or galaxy sitting on it does not count)
+            thin[j] = (np.median(w0[ls][low[ls] == j]), xm + ls[1].start, ym + ls[0].start, ux, uy, np.median(np.abs(perp)))
     for k, sl in enumerate(find_objects(lab), start=1):
         ext = max(sl[0].stop - sl[0].start, sl[1].stop - sl[1].start)
         if ext >= max_extent:
             continue
+        if thin:
+            me = lab[sl] == k; j = int(low[sl][me][0])
+            if j in thin:
+                level, xm, ym, ux, uy, half = thin[j]; by, bx = np.nonzero(me)
+                perp = -(bx + sl[1].start - xm)*uy + (by + sl[0].start - ym)*ux
+                # no brighter and no wider than the ridge it sits in
+                if np.max(w0[sl][me]) <= 2.5*level and np.max(np.abs(perp)) <= 3*half + 1:
+                    continue
         # a piece of a streak that the detector bands have cut into sections
         # is short but thin: leave elongated regions alone
         if ext >= 8:
@@ -410,7 +435,11 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             # by a few pixels, a satellite streak fills the line
             # nothing in the sky is sharper than the seeing: a line only a pixel
             # or two wide is a seam between detector segments or a bad row
-            keep = (width <= max_width) & (width >= min_width) & (med_snr > 0.5*nsigma) & (snr >= nsigma)
+            keep = (width <= max_width) & (width >= min_width) & (snr >= nsigma)
+            # tests that ask for the line to be bright from one side of the field to
+            # the other. A line that fails only these can still be a streak that
+            # starts or stops inside the field (see `partial` below)
+            along_fail = not (med_snr > 0.5*nsigma); partial_ok = False
             # a short chord across a corner of the field has few pixels and sits
             # next to two edges, so it has to be a clear detection
             entry['chord'] = int(_chord[tuple(np.round(fine, 4))][fi, fj])
@@ -456,7 +485,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                     intrinsic = np.sqrt(max(sm.var(ddof=1) - noise2, 0.0))
                     entry['unevenness'] = float(intrinsic/mean_all)
                     # scattered bright patches along a line are not a streak
-                    keep &= entry['unevenness'] <= max_uneven
+                    along_fail |= not (entry['unevenness'] <= max_uneven)
                 # the streak has to be there without its two brightest segments: a
                 # line through a galaxy core or a pair of stars is carried by them,
                 # while a real streak that crosses such a source is not
@@ -464,7 +493,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 n_rest = cnt[rest].sum()
                 trimmed = np.sum(sm[rest]*cnt[rest])/max(n_rest, 1)*np.sqrt(n_rest)/(sigma*float(zscale[i, 0]))
                 entry['trimmed_snr'] = float(trimmed)
-                keep &= trimmed > 0.7*nsigma
+                along_fail |= not (trimmed > 0.7*nsigma)
                 # a line hugging the edge of the field is the edge itself
                 entry['edge_fraction'] = float(np.mean(edge_dist[onl] < 6))
                 keep &= entry['edge_fraction'] <= 0.5
@@ -475,8 +504,26 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 # just above the noise: faint galaxy light along the rest of a
                 # line that follows a spiral arm does not count
                 bright = np.quantile(sm, 0.75)
-                entry['lit_fraction'] = float(np.mean(sm > np.maximum(seg_noise, 0.3*bright)))
-                keep &= entry['lit_fraction'] >= min_lit
+                entry['lit_fraction'] = float(np.mean(sm > np.maximum(seg_noise, 0.2*bright)))
+                along_fail |= not (entry['lit_fraction'] >= min_lit)
+                if along_fail:
+                    # a streak that starts or stops inside the field (the exposure
+                    # began or ended, or the object went into the Earth's shadow):
+                    # one unbroken lit stretch from the edge of the field, dark
+                    # beyond its end, and the same ridge all along the lit part,
+                    # which a galaxy disc or a diffraction spike is not
+                    lit = sm > np.maximum(3*seg_noise, 0.4*sm.max()); idx = np.nonzero(lit)[0]
+                    entry['segments'] = [float(v/max(sm.max(), 1e-300)) for v in sm]
+                    if 2 <= len(idx) < n_segments and np.all(np.diff(idx) == 1) and (idx[0] == 0 or idx[-1] == n_segments - 1):
+                        dark = np.ones(n_segments, bool); dark[max(idx[0] - 1, 0):idx[-1] + 2] = False          # leave out the piece where it ends
+                        lit_snr = np.sum(sm[idx]*cnt[idx])/np.sqrt(cnt[idx].sum())/(sigma*float(zscale[i, 0]))
+                        if lit_snr >= 2*nsigma and (not dark.any() or np.max(sm[dark]) < 0.25*np.median(sm[idx])):
+                            part = valid & (along >= edges_[idx[0]]) & (along <= edges_[idx[-1] + 1])
+                            pp = profile_consistency(work, dist, along, part, width, sigma, n_segments)
+                            partial_ok = bool(pp and pp['positive'] >= 1.0 and pp['n'] >= 6 and pp['corr'] >= min_corr
+                                              and pp['amp_scatter'] <= max_amp_scatter and pp['centre_rms'] <= 0.5)
+                            if partial_ok: entry['partial'] = True; entry['lit_range'] = (float(edges_[idx[0]]), float(edges_[idx[-1] + 1])); entry['profile_partial'] = pp
+                    keep &= partial_ok
                 # a streak comes back down to the background on both sides. The
                 # edge of the field or of a detector segment is a step: bright
                 # on one side only
@@ -508,6 +555,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                     # nothing on one side: the line runs along the edge of the data
                     entry['step'] = np.inf
                     keep = False
+            if along_fail and not partial_ok: keep = False
             if keep and bands is not None:
                 on = (np.abs(dist) <= max(width/2, 1.5)) & valid
                 bs = []
@@ -527,7 +575,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 elif short and (snr < short_sigma or width < 3): why = 'weak line across a corner of the field'
                 elif on_axis and not axis_ok: why = 'profile changes along a slicer direction'
                 elif entry.get('edge_fraction', 0) > 0.5: why = 'runs along the edge of the field'
-                elif med_snr <= 0.5*nsigma or snr < nsigma: why = 'not along whole line'
+                elif snr < nsigma or (med_snr <= 0.5*nsigma and entry.get('lit_fraction', 0) >= min_lit): why = 'not along whole line'
                 elif entry.get('trimmed_snr', np.inf) <= 0.7*nsigma: why = 'carried by a bright patch'
                 elif entry.get('lit_fraction', 1) < min_lit: why = 'only part of line lit'
                 elif entry.get('unevenness', 0) > max_uneven: why = 'patchy along the line'
