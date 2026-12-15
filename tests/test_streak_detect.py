@@ -152,3 +152,26 @@ def test_faint_streak_found_when_direction_is_given():
         hit_blind += ok(find_streaks(img)); hit_forced += ok(find_streaks(img, nsigma=4.0, angles=20 + np.arange(-1.5, 1.51, 0.5), parallel_sigma=0))
         false_forced += len(find_streaks(noise, nsigma=4.0, angles=20 + np.arange(-1.5, 1.51, 0.5), parallel_sigma=0))
     assert hit_forced >= 5 and hit_forced > hit_blind and false_forced <= 1
+
+
+def test_thin_disc_of_a_bright_galaxy_is_not_a_streak():
+    """A thin straight line along the long axis of a bright elongated galaxy, through its centre,
+    is the galaxy's own edge-on disc. The same line 70 pixels to the side is a streak."""
+    n = 300; y, x = np.mgrid[:n, :n].astype(float); ang = np.radians(35.0)
+    t = (x - 150)*np.cos(ang) + (y - 150)*np.sin(ang); d = -(x - 150)*np.sin(ang) + (y - 150)*np.cos(ang)
+    def image(offset):
+        rng = np.random.default_rng(8)
+        return rng.normal(0, 1, (n, n)) + 60.0*np.exp(-0.5*((t/70.0)**2 + (d/22.0)**2)) + 6.0*np.exp(-0.5*((d - offset)/1.8)**2)
+    along = lambda found: [f for f in found if abs(f['angle'] - 35) < 1.5]
+    assert len(along(find_streaks(image(0), max_galaxy_angle=-1))) == 1          # found when the rule is off
+    assert along(find_streaks(image(0))) == []
+    assert len(along(find_streaks(image(70)))) == 1
+
+
+def test_line_hugging_the_outline_of_the_field_is_not_a_streak():
+    """A bright row of pixels on the very edge of a rotated field has too few pixels to be checked."""
+    rng = np.random.default_rng(9); n = 300; y, x = np.mgrid[:n, :n].astype(float); ang = np.radians(12.0)
+    u = (x - 150)*np.cos(ang) + (y - 150)*np.sin(ang); v = -(x - 150)*np.sin(ang) + (y - 150)*np.cos(ang)
+    img = rng.normal(0, 1, (n, n)); img[(np.abs(v - 118) < 1.6) & (np.abs(u) < 120)] += 30.0                  # two bright rows on the top edge
+    img[(np.abs(u) > 120) | (np.abs(v) > 120)] = np.nan
+    assert find_streaks(img) == []

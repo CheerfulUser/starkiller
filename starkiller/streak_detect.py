@@ -192,6 +192,36 @@ def compact_sources(work, sigma, nsigma=5.0, max_extent=40, grow=1.0, min_grow=2
     return out
 
 
+def extended_objects(smooth, sigma, levels=(0.5, 0.2, 0.08), min_level=20.0, min_area=150, min_ratio=1.5):
+    """
+    Elongated bright extended objects (galaxies) in the smooth part of an image.
+
+    ``smooth`` is what the high-pass filter took out: galaxies and gradients,
+    without stars' cores or streaks. Regions above a few fractions of its peak
+    are measured by their second moments. Returns a list of ``(x, y, ux, uy,
+    major, minor)``: centre, unit vector along the long axis, and the rms
+    extent along and across it in pixels, for regions at least ``min_ratio``
+    times longer than wide. Empty when nothing stands ``min_level`` sigma
+    above the background.
+    """
+    from scipy.ndimage import label, find_objects
+    good = np.isfinite(smooth)
+    if good.sum() < 100: return []
+    s = np.where(good, smooth - np.nanmedian(smooth[good]), 0.0); top = s.max(); out = []
+    if not top > min_level*sigma: return []
+    for lev in levels:
+        if lev*top < 0.5*min_level*sigma: continue
+        lab, n = label(s > lev*top)
+        for k, sl in enumerate(find_objects(lab), start=1):
+            yy, xx = np.nonzero(lab[sl] == k)
+            if len(yy) < min_area: continue
+            xm, ym = xx.mean(), yy.mean()
+            ev, vec = np.linalg.eigh(np.cov(np.vstack([xx - xm, yy - ym])) + np.eye(2)/12)
+            if ev[1] >= min_ratio**2*ev[0]:
+                out.append((xm + sl[1].start, ym + sl[0].start, float(vec[0, 1]), float(vec[1, 1]), float(np.sqrt(ev[1])), float(np.sqrt(ev[0]))))
+    return out
+
+
 def profile_consistency(work, dist, along, valid, width, sigma, n_segments=8, reach=8):
     """
     How alike the brightness profile across a line is from one end to the other.
@@ -209,8 +239,13 @@ def profile_consistency(work, dist, along, valid, width, sigma, n_segments=8, re
     mean profile, leaving out the single worst piece), ``amp_scatter``
     (robust scatter of the ridge heights over their median), ``positive``
     (fraction of pieces whose ridge stands more than 2 sigma above its
-    wings), ``centre_rms`` (scatter of the ridge centres, pixels) and
-    ``n`` (pieces measured). Empty if the line is too short to measure.
+    wings), ``centre_rms`` (scatter of the ridge centres, pixels), ``n``
+    (pieces measured), and three numbers that describe one smooth hump, as an
+    elongated galaxy gives: ``single_peak`` (fraction of steps between
+    neighbouring pieces that rise towards the brightest piece and fall beyond
+    it), ``peak_pos`` (where the brightest piece is, 0 to 1 along the line)
+    and ``end_ratio`` (the brighter end piece over the brightest piece).
+    Empty if the line is too short to measure.
     """
     reach = int(max(reach, np.ceil(1.5*width) + 4))                      # room for wings beyond a wide streak
     sel = valid & (np.abs(dist) <= reach + 0.5) & np.isfinite(work)
@@ -237,12 +272,16 @@ def profile_consistency(work, dist, along, valid, width, sigma, n_segments=8, re
     for p in profs:
         s1 = p.std(); s2 = mean.std(); cc.append(float(np.mean((p - p.mean())*(mean - mean.mean()))/(s1*s2)) if s1 > 0 and s2 > 0 else 0.0)
     cc = np.sort(cc); med = np.median(amps); cens = np.array(cens); cens = cens[np.isfinite(cens)]
+    # One smooth hump: the height rises to a single piece and falls away on both sides of it.
+    kp = int(np.argmax(amps)); steps = np.r_[np.diff(amps[:kp + 1]) > 0, np.diff(amps[kp:]) < 0]
+    top = amps[kp]; ends = max(amps[0], amps[-1])
     return dict(corr=float(cc[1] if len(cc) > 1 else cc[0]), amp_scatter=float(1.4826*np.median(np.abs(amps - med))/med) if med > 0 else np.inf,
-                positive=float(np.mean(amps > 2*errs)), centre_rms=float(np.std(cens)) if len(cens) > 2 else np.inf, n=int(len(profs)))
+                positive=float(np.mean(amps > 2*errs)), centre_rms=float(np.std(cens)) if len(cens) > 2 else np.inf, n=int(len(profs)),
+                single_peak=float(np.mean(steps)) if len(steps) else 0.0, peak_pos=float(kp/(len(amps) - 1)), end_ratio=float(ends/top) if top > 0 else 1.0)
 
 
 def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15.0, min_width=1.5,
-                 grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, max_ridge_scatter=0.55, min_chord=40, short_sigma=10.0,
+                 grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, max_ridge_scatter=0.55, max_galaxy_angle=6.0, min_chord=40, short_sigma=10.0,
                  highpass_size=25, max_streaks=20, mask=None, cube=None, n_bands=4,
                  n_segments=8, parallel_sigma=4.5, min_lit=0.85, max_uneven=0.6, max_step=0.7, max_jump=1.5, rejected=None, angles=None,
                  verbose=False):
@@ -387,6 +426,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
 
     # stars would dominate a sum along a line, so take them out first
     valid &= ~compact_sources(work, sigma)
+    galaxies = extended_objects(np.where(np.isfinite(work), smooth, np.nan), sigma)
     streaks = []
 
     def search(angles, nsigma, spread):
@@ -485,7 +525,24 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             pa = entry['profile']
             entry['ridge_ok'] = not (pa and pa['n'] >= 6 and (pa['amp_scatter'] > max_ridge_scatter or (pa['amp_scatter'] > 0.35 and pa['centre_rms'] > 1.0)))
             keep &= entry['ridge_ok']
+            # a line along the long axis of an elongated galaxy, through its centre, is
+            # the galaxy's own disc (an edge-on disc is as thin and straight as a
+            # streak). A satellite would have to match both the direction and the
+            # position of the galaxy by chance. The object has to be much wider than
+            # the line (three times, and 20 pixels), so that what the filter leaves of
+            # a broad streak or of a train of streaks is not taken for one
+            entry['along_galaxy'] = False
+            for gx, gy, ux, uy, gmaj, gmin in galaxies:
+                dang = np.degrees(np.arccos(min(abs(ux*np.cos(ar) + uy*np.sin(ar)), 1.0)))
+                off = abs(-(gx - x0)*np.sin(ar) + (gy - y0)*np.cos(ar) - centre)
+                if dang <= max_galaxy_angle and off <= max(width, 4.0) + 4.0 and 2.355*gmin >= max(3.0*width, 20.0):
+                    entry['along_galaxy'] = True; break
+            keep &= not entry['along_galaxy']
             onl = (np.abs(dist) <= max(width/2, 1.5)) & valid
+            # a line with too few pixels on it to measure anything along it (it hugs
+            # the outline of the field) cannot be told from the outline itself
+            entry['measurable'] = bool(pa) or bool(onl.sum() >= 8*n_segments)
+            keep &= entry['measurable']
             entry['unevenness'] = 0.0
             if onl.sum() >= 8*n_segments:
                 edges_ = np.quantile(along[onl], np.linspace(0, 1, n_segments+1))
@@ -589,6 +646,8 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 elif on_axis and not axis_ok: why = 'profile changes along a slicer direction'
                 elif entry.get('edge_fraction', 0) > 0.5: why = 'runs along the edge of the field'
                 elif snr < nsigma or (med_snr <= 0.5*nsigma and entry.get('lit_fraction', 0) >= min_lit): why = 'not along whole line'
+                elif not entry.get('measurable', True): why = 'too few pixels on the line to check it'
+                elif entry.get('along_galaxy'): why = 'long axis of an extended object'
                 elif not entry.get('ridge_ok', True): why = 'brightness changes along the line'
                 elif entry.get('trimmed_snr', np.inf) <= 0.7*nsigma: why = 'carried by a bright patch'
                 elif entry.get('lit_fraction', 1) < min_lit: why = 'only part of line lit'
