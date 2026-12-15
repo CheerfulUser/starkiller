@@ -140,3 +140,15 @@ def test_streak_that_stops_inside_the_field_is_kept_and_a_disc_is_not():
     found = find_streaks(img)
     assert any(abs(f['m'] - m) < 0.03 and abs(f['c'] - 60) < 3 and f.get('partial') for f in found)
     assert not any(abs(f['m'] + 0.5) < 0.05 for f in found)
+
+
+def test_faint_streak_found_when_direction_is_given():
+    """A streak below the blind threshold is found when only its predicted direction is searched, at a lower threshold."""
+    hit_blind = hit_forced = false_forced = 0
+    for seed in range(6):
+        rng = np.random.default_rng(seed); n = 240; y, x = np.mgrid[:n, :n].astype(float); m = np.tan(np.radians(20.0))
+        noise = rng.normal(0, 1, (n, n)); img = noise + 0.42*np.exp(-0.5*(((y - m*x - 60)/np.hypot(m, 1))/1.7)**2)
+        ok = lambda found: any(abs(f['angle'] - 20) < 1.5 and abs(f['c'] - 60) < 4 for f in found)
+        hit_blind += ok(find_streaks(img)); hit_forced += ok(find_streaks(img, nsigma=4.0, angles=20 + np.arange(-1.5, 1.51, 0.5), parallel_sigma=0))
+        false_forced += len(find_streaks(noise, nsigma=4.0, angles=20 + np.arange(-1.5, 1.51, 0.5), parallel_sigma=0))
+    assert hit_forced >= 5 and hit_forced > hit_blind and false_forced <= 1

@@ -244,7 +244,7 @@ def profile_consistency(work, dist, along, valid, width, sigma, n_segments=8, re
 def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15.0, min_width=1.5,
                  grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, max_ridge_scatter=0.55, min_chord=40, short_sigma=10.0,
                  highpass_size=25, max_streaks=20, mask=None, cube=None, n_bands=4,
-                 n_segments=8, parallel_sigma=4.5, min_lit=0.85, max_uneven=0.6, max_step=0.7, max_jump=1.5, rejected=None,
+                 n_segments=8, parallel_sigma=4.5, min_lit=0.85, max_uneven=0.6, max_step=0.7, max_jump=1.5, rejected=None, angles=None,
                  verbose=False):
     """
     Find straight streaks that cross an image.
@@ -258,6 +258,11 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
         Detection threshold on the line signal to noise.
     angle_step : float
         Spacing of trial angles in degrees for the coarse search.
+    angles : 1d array, optional
+        Search only these angles (degrees from the x axis, spaced by
+        ``angle_step``) instead of all directions: for a streak whose
+        direction is predicted, which can then be looked for at a lower
+        ``nsigma``.
     min_chord : int
         Shortest chord through the field, in pixels, on which a streak is looked for.
     short_sigma : float
@@ -597,7 +602,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             # hide it and look again
             valid = valid & (np.abs(dist) > max(1.5*width, 6))
 
-    search(np.arange(-90 + angle_step, 90 + 1e-9, angle_step), nsigma, int(round(2.5/angle_step)))
+    search(np.arange(-90 + angle_step, 90 + 1e-9, angle_step) if angles is None else np.atleast_1d(angles), nsigma, int(round(2.5/angle_step)))
     # satellites launched together cross the field as a parallel train, so
     # once one streak is known the same direction is searched more deeply:
     # one angle instead of hundreds means far fewer chances of a false alarm
