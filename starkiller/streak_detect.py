@@ -284,7 +284,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                  grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, max_ridge_scatter=0.55, max_galaxy_angle=6.0, min_chord=40, short_sigma=10.0,
                  highpass_size=25, max_streaks=20, mask=None, cube=None, n_bands=4,
                  n_segments=8, parallel_sigma=4.5, min_lit=0.85, max_uneven=0.6, max_step=0.7, max_jump=1.5, rejected=None, angles=None,
-                 verbose=False):
+                 galaxies=None, core_level=20.0, min_rise=1.0, verbose=False):
     """
     Find straight streaks that cross an image.
 
@@ -371,6 +371,28 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
         The line is split into this many segments and must still be detected
         (at 0.7 ``nsigma``) without its two brightest ones. Rejects lines
         through galaxy cores, diffraction spikes and chance alignments.
+    galaxies : sequence of (x, y, a, b, angle), optional
+        Catalogued galaxies on the image: centre, semi-major and semi-minor
+        axes in pixels (a generous ellipse, such as D25 padded), and the
+        angle of the major axis in degrees from the x axis. Only a bright core
+        fakes a streak, so for each galaxy the core is the part of its ellipse
+        where the smooth light (what the high-pass filter took out, opened
+        with a disc wider than ``max_width`` so that streaks drop out) stands
+        more than ``core_level`` times the pixel noise above the background,
+        in one piece, the one nearest the catalogued centre.
+        Cores are left out of every sum along a line, so a streak that
+        crosses a galaxy is measured on either side of it; and a line within
+        ``max_galaxy_angle`` of a galaxy's major axis that passes through its
+        core is the galaxy's disc and is rejected. A galaxy with no bright
+        core changes nothing. When given, this replaces the search of the
+        image for elongated extended objects.
+    core_level : float
+        Brightness of a galaxy core, in units of the pixel noise.
+    min_rise : float
+        A streak adds light, so in every one of the ``n_segments`` pieces of
+        the line (the lit ones, for a streak that ends in the field) the
+        unfiltered image on the line must stand above the mean of its two
+        sides (stars and catalogued galaxy cores left out); the lowest rise allowed, in units of its noise. Set on MUSE previews: real streaks crossing galaxies measured 3 to 70; a line along a galaxy bulge the filter had made, 0.
 
     Returns
     -------
@@ -426,7 +448,30 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
 
     # stars would dominate a sum along a line, so take them out first
     valid &= ~compact_sources(work, sigma)
-    galaxies = extended_objects(np.where(np.isfinite(work), smooth, np.nan), sigma)
+    cores = []                                  # catalogued galaxies with a bright core: centre, axis, core extent across the axis
+    if galaxies is not None:
+        good = np.isfinite(smooth) & np.isfinite(work)
+        from scipy.ndimage import grey_opening, label
+        light = np.where(good, smooth - np.nanmedian(smooth[good]), 0.0) if good.any() else np.zeros(img.shape)
+        # a bright streak leaves light in the smooth image too, but it is narrow:
+        # an opening wider than the widest streak keeps only broad light
+        w = int(2*np.ceil(max_width) + 1); light = grey_opening(light, footprint=(np.hypot(*np.mgrid[-w//2 + 1:w//2 + 1, -w//2 + 1:w//2 + 1]) <= w/2))
+        for gx, gy, ga, gb, gang in galaxies:
+            t = np.radians(gang); ux, uy = np.cos(t), np.sin(t)
+            s_ = (xx - gx)*ux + (yy - gy)*uy; q_ = -(xx - gx)*uy + (yy - gy)*ux
+            core = good & ((s_/max(ga, 1.0))**2 + (q_/max(gb, 1.0))**2 <= 1) & (light > core_level*sigma)
+            if core.sum() < 10: continue
+            # the core is the bright region at the galaxy, not any bright patch in its ellipse:
+            # keep the piece nearest the catalogued centre
+            lab, n = label(core)
+            if n > 1:
+                d2 = (xx - gx)**2 + (yy - gy)**2; k = lab[core][np.argmin(d2[core])]; core = lab == k
+            if core.sum() < 10: continue
+            valid &= ~core
+            cores.append((gx, gy, ux, uy, float(np.quantile(np.abs(q_[core]), 0.9))))
+        extended = []
+    else:
+        extended = extended_objects(np.where(np.isfinite(work), smooth, np.nan), sigma)
     streaks = []
 
     def search(angles, nsigma, spread):
@@ -532,10 +577,16 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             # the line (three times, and 20 pixels), so that what the filter leaves of
             # a broad streak or of a train of streaks is not taken for one
             entry['along_galaxy'] = False
-            for gx, gy, ux, uy, gmaj, gmin in galaxies:
+            for gx, gy, ux, uy, gmaj, gmin in extended:
                 dang = np.degrees(np.arccos(min(abs(ux*np.cos(ar) + uy*np.sin(ar)), 1.0)))
                 off = abs(-(gx - x0)*np.sin(ar) + (gy - y0)*np.cos(ar) - centre)
                 if dang <= max_galaxy_angle and off <= max(width, 4.0) + 4.0 and 2.355*gmin >= max(3.0*width, 20.0):
+                    entry['along_galaxy'] = True; break
+            # with a catalogue: along a catalogued major axis and through the bright core
+            for gx, gy, ux, uy, half in cores:
+                dang = np.degrees(np.arccos(min(abs(ux*np.cos(ar) + uy*np.sin(ar)), 1.0)))
+                off = abs(-(gx - x0)*np.sin(ar) + (gy - y0)*np.cos(ar) - centre)
+                if dang <= max_galaxy_angle and off <= half + max(width, 4.0):
                     entry['along_galaxy'] = True; break
             keep &= not entry['along_galaxy']
             onl = (np.abs(dist) <= max(width/2, 1.5)) & valid
@@ -626,6 +677,24 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                     entry['step'] = np.inf
                     keep = False
             if along_fail and not partial_ok: keep = False
+            # a satellite adds light: in every piece of the line it stands above the
+            # image on both sides of it, before any filtering. Where the filter has
+            # turned the edge or the slope of a galaxy into a ridge, the line is
+            # fainter than its surroundings somewhere along it
+            if keep and onl.sum() >= 8*n_segments:
+                offs = max(1.2*width, 3.0); rng = entry.get('lit_range', (-np.inf, np.inf))
+                pe = np.quantile(along[onl], np.linspace(0, 1, n_segments + 1)); worst = np.inf
+                for a_, b_ in zip(pe[:-1], pe[1:]):
+                    if b_ < rng[0] or a_ > rng[1]: continue
+                    seg_ = (along >= a_) & (along <= b_) & valid & np.isfinite(img)          # stars and catalogued cores left out
+                    on_ = img[seg_ & (np.abs(dist) <= max(width/2, 1.5))]
+                    sides = [img[seg_ & (dist > lo_) & (dist <= hi_)] for lo_, hi_ in ((-offs - 3, -offs), (offs, offs + 3))]
+                    if len(on_) < 4 or min(len(q) for q in sides) < 4: continue
+                    noise = 1.2533*sigma*np.sqrt(1/len(on_) + 1/min(len(q) for q in sides))
+                    worst = min(worst, (np.median(on_) - 0.5*sum(np.median(q) for q in sides))/noise)     # the mean of the two sides takes out a gradient
+                entry['min_rise_sigma'] = float(worst)
+                entry['above_surroundings'] = bool(worst >= min_rise)
+                keep &= entry['above_surroundings']
             if keep and bands is not None:
                 on = (np.abs(dist) <= max(width/2, 1.5)) & valid
                 bs = []
@@ -647,13 +716,14 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 elif entry.get('edge_fraction', 0) > 0.5: why = 'runs along the edge of the field'
                 elif snr < nsigma or (med_snr <= 0.5*nsigma and entry.get('lit_fraction', 0) >= min_lit): why = 'not along whole line'
                 elif not entry.get('measurable', True): why = 'too few pixels on the line to check it'
-                elif entry.get('along_galaxy'): why = 'long axis of an extended object'
+                elif entry.get('along_galaxy'): why = 'long axis of a catalogued galaxy' if galaxies is not None else 'long axis of an extended object'
                 elif not entry.get('ridge_ok', True): why = 'brightness changes along the line'
                 elif entry.get('trimmed_snr', np.inf) <= 0.7*nsigma: why = 'carried by a bright patch'
                 elif entry.get('lit_fraction', 1) < min_lit: why = 'only part of line lit'
                 elif entry.get('unevenness', 0) > max_uneven: why = 'patchy along the line'
                 elif entry.get('step', 0) >= max_step: why = 'edge, not a ridge'
                 elif entry.get('jump_peak', 0) >= max_jump and entry.get('jump_sigma', 0) >= 5: why = 'side of a broad bright object'
+                elif not entry.get('above_surroundings', True): why = 'fainter than its surroundings'
                 else: why = 'not at all wavelengths'
                 rejected.append(dict(entry, reason=why))
             if keep:
