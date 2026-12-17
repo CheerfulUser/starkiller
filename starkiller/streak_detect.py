@@ -284,7 +284,7 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                  grid_angle=None, axis_tol=2.0, axis_sigma=12.0, axis_min_width=4.0, seam_tol=6.0, min_corr=0.9, max_amp_scatter=0.2, max_ridge_scatter=0.55, max_galaxy_angle=6.0, min_chord=40, short_sigma=10.0,
                  highpass_size=25, max_streaks=20, mask=None, cube=None, n_bands=4,
                  n_segments=8, parallel_sigma=4.5, min_lit=0.85, max_uneven=0.6, max_step=0.7, max_jump=1.5, rejected=None, angles=None,
-                 galaxies=None, core_level=20.0, min_rise=1.0, verbose=False):
+                 galaxies=None, core_level=20.0, core_frac=0.5, min_rise=1.0, verbose=False):
     """
     Find straight streaks that cross an image.
 
@@ -375,24 +375,28 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
         Catalogued galaxies on the image: centre, semi-major and semi-minor
         axes in pixels (a generous ellipse, such as D25 padded), and the
         angle of the major axis in degrees from the x axis. Only a bright core
-        fakes a streak, so for each galaxy the core is the part of its ellipse
+        fakes a streak along the galaxy, so for each galaxy the core is the part of its ellipse
         where the smooth light (what the high-pass filter took out, opened
         with a disc wider than ``max_width`` so that streaks drop out) stands
-        more than ``core_level`` times the pixel noise above the background,
-        in one piece, the one nearest the catalogued centre.
-        Cores are left out of every sum along a line, so a streak that
-        crosses a galaxy is measured on either side of it; and a line within
-        ``max_galaxy_angle`` of a galaxy's major axis that passes through its
-        core is the galaxy's disc and is rejected. A galaxy with no bright
-        core changes nothing. When given, this replaces the search of the
-        image for elongated extended objects.
+        more than ``core_level`` times the pixel noise above the background
+        and more than ``core_frac`` of its peak in the ellipse, in one piece,
+        the one nearest the catalogued centre.
+        A line within ``max_galaxy_angle`` of a galaxy's catalogued major axis
+        that passes through its core is the galaxy's disc and is rejected. A
+        galaxy with no bright core changes nothing. Cores are not masked: that
+        cut real streaks crossing them, and a line that is only galaxy light
+        fails ``min_rise``. This adds to the search of the image for
+        elongated extended objects, which still runs.
     core_level : float
         Brightness of a galaxy core, in units of the pixel noise.
+    core_frac : float
+        Brightness of a galaxy core as a fraction of the galaxy's peak (0.5:
+        the bright core only, not the halo around it).
     min_rise : float
         A streak adds light, so in every one of the ``n_segments`` pieces of
-        the line (the lit ones, for a streak that ends in the field) the
+        the line but one (the lit ones, for a streak that ends in the field) the
         unfiltered image on the line must stand above the mean of its two
-        sides (stars and catalogued galaxy cores left out); the lowest rise allowed, in units of its noise. Set on MUSE previews: real streaks crossing galaxies measured 3 to 70; a line along a galaxy bulge the filter had made, 0.
+        sides (stars, catalogued galaxy cores and clipped pixels left out); the lowest rise allowed, in units of its noise. Set on MUSE previews: real streaks crossing galaxies measured 3 to 70; a line along a galaxy bulge the filter had made, 0.
 
     Returns
     -------
@@ -459,7 +463,9 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
         for gx, gy, ga, gb, gang in galaxies:
             t = np.radians(gang); ux, uy = np.cos(t), np.sin(t)
             s_ = (xx - gx)*ux + (yy - gy)*uy; q_ = -(xx - gx)*uy + (yy - gy)*ux
-            core = good & ((s_/max(ga, 1.0))**2 + (q_/max(gb, 1.0))**2 <= 1) & (light > core_level*sigma)
+            ell = good & ((s_/max(ga, 1.0))**2 + (q_/max(gb, 1.0))**2 <= 1)
+            if not ell.any(): continue
+            core = ell & (light > max(core_level*sigma, core_frac*light[ell].max()))
             if core.sum() < 10: continue
             # the core is the bright region at the galaxy, not any bright patch in its ellipse:
             # keep the piece nearest the catalogued centre
@@ -467,11 +473,8 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             if n > 1:
                 d2 = (xx - gx)**2 + (yy - gy)**2; k = lab[core][np.argmin(d2[core])]; core = lab == k
             if core.sum() < 10: continue
-            valid &= ~core
             cores.append((gx, gy, ux, uy, float(np.quantile(np.abs(q_[core]), 0.9))))
-        extended = []
-    else:
-        extended = extended_objects(np.where(np.isfinite(work), smooth, np.nan), sigma)
+    extended = extended_objects(np.where(np.isfinite(work), smooth, np.nan), sigma)
     streaks = []
 
     def search(angles, nsigma, spread):
@@ -683,17 +686,22 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
             # fainter than its surroundings somewhere along it
             if keep and onl.sum() >= 8*n_segments:
                 offs = max(1.2*width, 3.0); rng = entry.get('lit_range', (-np.inf, np.inf))
-                pe = np.quantile(along[onl], np.linspace(0, 1, n_segments + 1)); worst = np.inf
+                pe = np.quantile(along[onl], np.linspace(0, 1, n_segments + 1)); worst = np.inf; rises = []
+                # a clipped (saturated) pixel cannot be brighter than its neighbours:
+                # pieces of the line are judged on unclipped pixels only
+                top = np.nanmax(img); unclipped = np.isfinite(img) & (img < top - 1e-3*abs(top))
                 for a_, b_ in zip(pe[:-1], pe[1:]):
                     if b_ < rng[0] or a_ > rng[1]: continue
-                    seg_ = (along >= a_) & (along <= b_) & valid & np.isfinite(img)          # stars and catalogued cores left out
+                    seg_ = (along >= a_) & (along <= b_) & valid & unclipped          # stars, catalogued cores and clipped pixels left out
                     on_ = img[seg_ & (np.abs(dist) <= max(width/2, 1.5))]
                     sides = [img[seg_ & (dist > lo_) & (dist <= hi_)] for lo_, hi_ in ((-offs - 3, -offs), (offs, offs + 3))]
                     if len(on_) < 4 or min(len(q) for q in sides) < 4: continue
                     noise = 1.2533*sigma*np.sqrt(1/len(on_) + 1/min(len(q) for q in sides))
-                    worst = min(worst, (np.median(on_) - 0.5*sum(np.median(q) for q in sides))/noise)     # the mean of the two sides takes out a gradient
-                entry['min_rise_sigma'] = float(worst)
-                entry['above_surroundings'] = bool(worst >= min_rise)
+                    rises.append((np.median(on_) - 0.5*sum(np.median(q) for q in sides))/noise)     # the mean of the two sides takes out a gradient
+                    worst = min(worst, rises[-1])
+                entry['min_rise_sigma'] = float(worst); entry['rises'] = [round(float(v), 1) for v in rises]
+                # one piece may fail: a streak can end there, or meet the field edge or a star
+                entry['above_surroundings'] = bool(len(rises) < 3 or sorted(rises)[1] >= min_rise)
                 keep &= entry['above_surroundings']
             if keep and bands is not None:
                 on = (np.abs(dist) <= max(width/2, 1.5)) & valid
@@ -728,8 +736,9 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                 rejected.append(dict(entry, reason=why))
             if keep:
                 streaks.append(entry)
-            # hide it and look again
-            valid = valid & (np.abs(dist) > max(1.5*width, 6))
+            # hide it and look again; a broad feature (rejected as too wide) hides no
+            # more than the widest streak would, so a streak crossing it is still found
+            valid = valid & (np.abs(dist) > max(1.5*min(width, max_width), 6))
 
     search(np.arange(-90 + angle_step, 90 + 1e-9, angle_step) if angles is None else np.atleast_1d(angles), nsigma, int(round(2.5/angle_step)))
     # satellites launched together cross the field as a parallel train, so
