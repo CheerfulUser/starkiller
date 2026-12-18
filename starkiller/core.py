@@ -17,6 +17,7 @@ from astropy.coordinates import SkyCoord
 from astropy.stats import sigma_clipped_stats, sigma_clip
 import astropy.units as u
 from astropy.wcs import WCS
+from astropy.wcs.utils import proj_plane_pixel_scales
 from copy import deepcopy
 
 
@@ -29,7 +30,6 @@ from copy import deepcopy
 from astropy.coordinates import SkyCoord, Angle
 from astropy import units as u
 import pandas as pd
-from astroquery.vizier import Vizier
 
 from scipy.optimize import minimize
 import astropy.table as at
@@ -74,7 +74,7 @@ class starkiller():
 				 psf_preference='data',plot=True,run=True,verbose=True,numcores=5,rerun_cal=False,
 				 calc_psf_only=False,flux_correction=True,wavelength_sol='air',
 				 show_specs=False,fuzzy=False,background=False,satellite=False,sat_sigma:float=3.0,kill_stars=True,force_flux_correction=False,
-				 detector_background='edges'):
+				 detector_background='edges',sat_fit_profile=True,sat_scint_psf=True):
 		"""
 		Deploys the starkiller! Applying starkiller to an IFU data cube will determine the specral types of all sources, model the scene, and subtract the scene from the data.
 
@@ -183,6 +183,8 @@ class starkiller():
 		self._background = background
 		self._detector_background = detector_background
 		self._kill_stars = kill_stars
+		self._sat_fit_profile = sat_fit_profile
+		self._sat_scint_psf = sat_scint_psf
 
 		if (key_filter is None) & (catalog is None):
 			if get_catalog.lower() == 'gaia':
@@ -246,7 +248,14 @@ class starkiller():
 		if (self._detector_background is not None) and ('MUSE' in str(self.header0.get('INSTRUME',''))):
 			from .detector_bkg import correct_cube
 			posang = self.header0.get('ESO INS DROT POSANG',0.0)
-			pixscale = abs(self.header1.get('CD2_2',0.2/3600))*3600
+			try:
+				pixscale = float(np.mean(proj_plane_pixel_scales(self.wcs.celestial))*3600.0)
+			except Exception:
+				cd11 = self.header1.get('CD1_1', -0.2/3600)
+				cd12 = self.header1.get('CD1_2', 0.0)
+				cd21 = self.header1.get('CD2_1', 0.0)
+				cd22 = self.header1.get('CD2_2', 0.2/3600)
+				pixscale = float(np.sqrt(abs(cd11*cd22 - cd12*cd21))*3600.0)
 			self.cube, info = correct_cube(self.cube,posang=posang,pixscale=pixscale,
 										   method=self._detector_background)
 			self.detector_bkg_info = info
@@ -653,7 +662,7 @@ class starkiller():
 					m = 'Failed fitting sources, inceasing number of sources'
 				safety += 1
 			if failed:
-				m = 'Could not match sources, send the data to Ryan!'
+				m = 'Could not match catalogue sources to detected image sources.'
 				raise ValueError(m)
 
 		if method.lower() == 'shift':
@@ -1314,13 +1323,14 @@ class starkiller():
 		if self._search_satellite:
 			if self.verbose:
 				print('Checking for satellites')
+			use_scint = bool(self._sat_scint_psf or (self.psf_preference == 'scint'))
+			use_prof = bool(self._sat_fit_profile or (self.psf_preference == 'scint'))
 			self.satellite = sat_killer(self.cube,self.psf,num_cores=self.numcores,wavelength=self.lam, sat_sigma = self._sat_sigma, savename=self.savepath,
-										scint_psf=(self.psf_preference == 'scint'),
-										fit_profile=(self.psf_preference == 'scint'),
+										scint_psf=use_scint,
+										fit_profile=use_prof,
 										block_labels=self.detector_blocks,
-										grid_angle=(self.header0.get('ESO INS DROT POSANG',None) if 'MUSE' in str(self.header0.get('INSTRUME','')) else None))
-			if self.plot:
-				self.satellite.plot_lines()
+										grid_angle=(self.header0.get('ESO INS DROT POSANG',None) if 'MUSE' in str(self.header0.get('INSTRUME','')) else None),
+										plot=self.plot)
 			if self.satellite.sat_num == 0:
 				print('!!! No satellite detected !!!')
 				self._search_satellite = False
@@ -1586,7 +1596,7 @@ class starkiller():
 		length : float
 			Trail length in pixels. Default is 1 (point source).
 		angle : float
-			Trail angle in radians. Default is 0.
+			Trail angle in degrees. Default is 0.
 		"""
 		#set to ints because they are not set earlier #! magic numbers that are reset later
 		self.x_length = 10
@@ -1674,6 +1684,7 @@ class starkiller():
 				print('Saved reduction')
 		except Exception:
 			print(traceback.format_exc())
+			raise
 
 
 

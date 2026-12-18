@@ -540,6 +540,7 @@ class create_psf():
         # the fit sees pixel-averaged data; a unit pixel projected onto any
         # direction adds 1/12 px^2 of variance, which the renderer adds back
         self.stddev = float(np.sqrt(max(fit.x[0]**2 - 1/12, 0.09)))
+        self.seeing_stddev = self.stddev
         if use_defocus:
             self.defocus_radius = float(fit.x[4])
             self.psf_profile = 'defocus'
@@ -1207,19 +1208,27 @@ class create_psf():
 
     def _scale_width(self, scale):
         """Multiply the seeing width of the profile by ``scale``; returns the values to restore."""
-        saved = (self.stddev, self.alpha, getattr(self, 'psf_sigmas', None))
+        saved = (self.stddev, self.alpha, getattr(self, 'psf_sigmas', None), getattr(self, 'seeing_stddev', None))
         self.stddev = self.stddev*scale
         self.alpha = self.alpha*scale
         if saved[2] is not None:
-            self.psf_sigmas = np.asarray(saved[2])*scale
+            sig0 = np.asarray(saved[2], dtype=float)
+            if getattr(self, 'defocus_radius', 0.0) > 0.0:
+                s_see = float(saved[3] if saved[3] is not None else saved[0])
+                self.psf_sigmas = np.sqrt(np.maximum(sig0**2 + (scale**2 - 1.0)*s_see**2, 0.09))
+            else:
+                self.psf_sigmas = sig0*scale
         return saved
 
     def _restore_width(self, saved):
         self.stddev, self.alpha = saved[0], saved[1]
         if saved[2] is not None:
             self.psf_sigmas = saved[2]
+        if len(saved) > 3 and saved[3] is not None:
+            self.seeing_stddev = saved[3]
 
-    def fit_width_trend(self, cube, wavelength=None, n_bands=8, scales=None, max_power=0.6):
+    def fit_width_trend(self, cube, wavelength=None, n_bands=8, scales=None, max_power=0.6,
+                        labels=None, min_block_pixels=20):
         """
         Measure how the PSF width changes with wavelength along a cube.
 
@@ -1243,6 +1252,8 @@ class create_psf():
         max_power : float
             Largest size of the power-law index allowed (seeing theory gives
             -0.2); outside it the trend is taken to be unmeasured.
+        labels : 2d int array, optional
+            Detector block map of the stamp; fits per-block backgrounds.
 
         Returns
         -------
@@ -1272,6 +1283,7 @@ class create_psf():
         # kept so psf_flux_cube can interpolate between them instead of rendering again
         self._width_cache = dict(scales=scales.copy(), psfs=psfs, shift=(self.source_x, self.source_y),
                                  shape=self.longpsf.shape)
+        lab_flat = np.asarray(labels).ravel() if labels is not None else None
         edges = np.linspace(0, n, n_bands+1).astype(int)
         best = np.full(n_bands, np.nan); blam = np.full(n_bands, np.nan)
         for b in range(n_bands):
@@ -1279,11 +1291,22 @@ class create_psf():
                 warnings.simplefilter('ignore')
                 img = np.nanmedian(cube[edges[b]:edges[b+1]], axis=0).ravel()
             ok = np.isfinite(img)
+            if lab_flat is not None:
+                ok &= lab_flat >= 0
+                ids, counts = np.unique(lab_flat[ok], return_counts=True)
+                ids = ids[counts >= min_block_pixels]
+                ok &= np.isin(lab_flat, ids)
+                if len(ids) == 0:
+                    continue
+                B_cols = np.zeros((ok.sum(), len(ids)))
+                B_cols[np.arange(ok.sum()), np.searchsorted(ids, lab_flat[ok])] = 1.0
+            else:
+                B_cols = np.ones((ok.sum(), 1))
             if ok.sum() < 50:
                 continue
             chi = np.full(len(scales), np.nan)
             for k in range(len(scales)):
-                M = np.column_stack([psfs[k][ok], np.ones(ok.sum())])
+                M = np.column_stack([psfs[k][ok], B_cols])
                 coef, *_ = np.linalg.lstsq(M, img[ok], rcond=None)
                 chi[k] = np.sum((img[ok] - M @ coef)**2)
             k = int(np.argmin(chi))
@@ -1306,7 +1329,52 @@ class create_psf():
         self.width_scale = scale
         return scale
 
-    def psf_flux_cube(self,cube,labels=None,min_block_pixels=20,width_scale=None,n_widths=15):
+    def width_basis(self, width_scale=None, n_widths=15, shiftx=None, shifty=None):
+        """
+        Render the unique chromatic width-scaled 2D PSFs and slice-to-level map.
+
+        Returns ``(models, which)`` where ``models`` has shape
+        ``(n_levels, ny, nx)`` and ``which`` is an integer array of length
+        ``n_slices`` indexing ``models``, matching ``psf_flux_cube``.
+        """
+        sx = self.source_x if shiftx is None else shiftx
+        sy = self.source_y if shifty is None else shifty
+        ws = getattr(self, 'width_scale', None) if width_scale is None else width_scale
+        if ws is None or np.allclose(ws, 1.0) or 'data' in self.psf_profile:
+            if 'data' in self.psf_profile:
+                m0 = shift(self.data_psf, [sy, sx], mode='nearest')
+            else:
+                self.generate_line_psf(shiftx=sx, shifty=sy)
+                m0 = self.longpsf.copy()
+                self.generate_line_psf(shiftx=0, shifty=0)
+            n = 1 if ws is None else len(ws)
+            return m0[np.newaxis], np.zeros(n, dtype=int)
+        ws = np.asarray(ws, dtype=float)
+        levels = np.linspace(ws.min(), ws.max(), max(int(n_widths), 2))
+        raw_which = np.argmin(np.abs(ws[:, None] - levels[None, :]), axis=1)
+        uniq, inv = np.unique(raw_which, return_inverse=True)
+        cache = getattr(self, '_width_cache', None)
+        models = []
+        for k in uniq:
+            if (cache is not None and cache['shift'] == (sx, sy)
+                    and cache['scales'][0] <= levels[k] <= cache['scales'][-1]):
+                j = int(np.clip(np.searchsorted(cache['scales'], levels[k]) - 1, 0, len(cache['scales']) - 2))
+                w = (levels[k] - cache['scales'][j])/(cache['scales'][j+1] - cache['scales'][j])
+                model = ((1 - w)*cache['psfs'][j] + w*cache['psfs'][j+1]).reshape(cache['shape'])
+            else:
+                saved = self._scale_width(levels[k])
+                try:
+                    self.generate_line_psf(shiftx=sx, shifty=sy)
+                    model = self.longpsf.copy()
+                finally:
+                    self._restore_width(saved)
+            models.append(model)
+        if 'data' not in self.psf_profile:
+            self.generate_line_psf(shiftx=0, shifty=0)
+        return np.array(models), inv
+
+    def psf_flux_cube(self,cube,labels=None,min_block_pixels=20,width_scale=None,n_widths=15,
+                      return_residual=True):
         """
         Fit the PSF flux to every slice of a cube.
 
@@ -1317,43 +1385,41 @@ class create_psf():
         other parameters and the returns.
         """
         if width_scale is None or np.allclose(width_scale, 1.0) or 'data' in self.psf_profile:
-            return self._psf_flux_cube_fixed(cube, labels=labels, min_block_pixels=min_block_pixels)
+            return self._psf_flux_cube_fixed(cube, labels=labels, min_block_pixels=min_block_pixels,
+                                             return_residual=return_residual)
         cube = np.asarray(cube)
         ws = np.asarray(width_scale, dtype=float)
         if len(ws) != len(cube):
             raise ValueError('width_scale needs one value per slice')
-        levels = np.linspace(ws.min(), ws.max(), max(int(n_widths), 2))
-        which = np.argmin(np.abs(ws[:, None] - levels[None, :]), axis=1)
-        flux = np.zeros(len(cube)); bkg = np.zeros(len(cube))
-        resid = np.empty(cube.shape, dtype=float); blocks = None
-        for k in np.unique(which):
-            sel = which == k
-            cache = getattr(self, '_width_cache', None)
-            if (cache is not None and cache['shift'] == (self.source_x, self.source_y)
-                    and cache['scales'][0] <= levels[k] <= cache['scales'][-1]):
-                # PSF at this width from the two nearest rendered widths
-                j = int(np.clip(np.searchsorted(cache['scales'], levels[k]) - 1, 0, len(cache['scales']) - 2))
-                w = (levels[k] - cache['scales'][j])/(cache['scales'][j+1] - cache['scales'][j])
-                model = ((1 - w)*cache['psfs'][j] + w*cache['psfs'][j+1]).reshape(cache['shape'])
-                f, r = self._psf_flux_cube_fixed(cube[sel], labels=labels, min_block_pixels=min_block_pixels, psf=model)
-            else:
-                saved = self._scale_width(levels[k])
-                try:
-                    f, r = self._psf_flux_cube_fixed(cube[sel], labels=labels, min_block_pixels=min_block_pixels)
-                finally:
-                    self._restore_width(saved)
-            flux[sel] = f; bkg[sel] = self.background; resid[sel] = r
-            if labels is not None:
-                if blocks is None:
-                    blocks = np.zeros((len(cube), self.block_background.shape[1]))
-                blocks[sel] = self.block_background
+        models, which = self.width_basis(width_scale=ws, n_widths=n_widths)
+        flux = np.zeros(len(cube)); flux_err = np.zeros(len(cube)); bkg = np.zeros(len(cube))
+        resid = np.empty(cube.shape, dtype=cube.dtype) if return_residual else None
+        all_ids = None; blocks = None
+        if labels is not None:
+            lab_all = np.asarray(labels).ravel()
+            use_all = np.isfinite(cube.reshape(len(cube), -1)).any(axis=0) & (lab_all >= 0)
+            u_ids, u_cnt = np.unique(lab_all[use_all], return_counts=True)
+            all_ids = u_ids[u_cnt >= min_block_pixels]
+            blocks = np.full((len(cube), len(all_ids)), np.nan)
+        for m_idx in range(len(models)):
+            sel = which == m_idx
+            f, r = self._psf_flux_cube_fixed(cube[sel], labels=labels, min_block_pixels=min_block_pixels,
+                                             psf=models[m_idx], return_residual=return_residual)
+            flux[sel] = f; flux_err[sel] = self.flux_err; bkg[sel] = self.background
+            if return_residual:
+                resid[sel] = r
+            if labels is not None and len(all_ids) > 0 and len(self.block_ids) > 0:
+                cols = np.searchsorted(all_ids, self.block_ids)
+                ok_c = (cols < len(all_ids)) & (all_ids[np.minimum(cols, len(all_ids) - 1)] == self.block_ids)
+                blocks[np.ix_(np.flatnonzero(sel), cols[ok_c])] = self.block_background[:, ok_c]
         if blocks is not None:
+            self.block_ids = all_ids
             self.block_background = blocks
         self.generate_line_psf(shiftx=0, shifty=0)
-        self.flux = flux; self.background = bkg; self.image_residual = resid
+        self.flux = flux; self.flux_err = flux_err; self.background = bkg; self.image_residual = resid
         return self.flux, self.image_residual
 
-    def _psf_flux_cube_fixed(self,cube,labels=None,min_block_pixels=20,psf=None):
+    def _psf_flux_cube_fixed(self,cube,labels=None,min_block_pixels=20,psf=None,return_residual=True):
         """
         Fit one PSF's flux to every slice of a cube in one linear solve.
 
@@ -1372,12 +1438,15 @@ class create_psf():
             accounts for offsets between detector segments under the source.
         min_block_pixels : int
             Blocks with fewer usable pixels than this are left out of the fit.
+        return_residual : bool, optional
+            If False, skip allocating the 3D residual cube and return None
+            for ``residual``.
 
         Returns
         -------
         flux : 1d numpy array
             Flux of the PSF in each slice.
-        residual : 3d numpy array
+        residual : 3d numpy array or None
             Cube after subtracting the scaled PSF from each slice.
         """
         cube = np.asarray(cube)
@@ -1404,10 +1473,13 @@ class create_psf():
             pd_ = d0 @ p
             sd = d0.sum(axis=1)
             det = pp*n - sp*sp
-            ok = np.abs(det) > 1e-14*np.abs(pp*n) 
-            det = np.where(ok, det, 1.0)
-            flux = np.where(ok, (n*pd_ - sp*sd)/det, 0.0)
-            bkg = np.where(ok, (pp*sd - sp*pd_)/det, 0.0)
+            ok = np.abs(det) > 1e-14*np.abs(pp*n)
+            det_safe = np.where(ok, det, 1.0)
+            flux = np.where(ok, (n*pd_ - sp*sd)/det_safe, 0.0)
+            bkg = np.where(ok, (pp*sd - sp*pd_)/det_safe, 0.0)
+            fit_resid = np.where(finite, d - flux[:, None]*p[None, :] - bkg[:, None], 0.0)
+            s2 = np.sum(fit_resid**2, axis=1)/np.maximum(n - 2.0, 1.0)
+            flux_err = np.where(ok, np.sqrt(np.maximum(n/det_safe, 0.0)*s2), np.nan)
         else:
             # one design matrix for all slices: the PSF plus a constant per block
             lab = np.asarray(labels).ravel()
@@ -1417,15 +1489,25 @@ class create_psf():
             use &= np.isin(lab, ids)
             M = np.zeros((use.sum(), 1+len(ids)))
             M[:,0] = p[use]
-            M[np.arange(use.sum()), 1+np.searchsorted(ids, lab[use])] = 1.0
+            if len(ids):
+                M[np.arange(use.sum()), 1+np.searchsorted(ids, lab[use])] = 1.0
             coef = np.linalg.lstsq(M, d0[:,use].T, rcond=None)[0]
             flux = coef[0]
             self.block_ids = ids
             self.block_background = coef[1:].T
             bkg = self.block_background.mean(axis=1) if len(ids) else np.zeros(len(cube))
+            fit_resid = d0[:, use].T - M @ coef
+            dof = max(M.shape[0] - M.shape[1], 1)
+            s2 = np.sum(fit_resid**2, axis=0)/dof
+            c00 = float(np.linalg.pinv(M.T @ M)[0, 0])
+            flux_err = np.sqrt(max(c00, 0.0)*s2)
         self.flux = flux
+        self.flux_err = flux_err
         self.background = bkg
-        self.image_residual = cube - psf[np.newaxis]*flux[:,np.newaxis,np.newaxis]
+        if return_residual:
+            self.image_residual = cube - psf[np.newaxis]*flux[:,np.newaxis,np.newaxis]
+        else:
+            self.image_residual = None
 
         if given:
             pass

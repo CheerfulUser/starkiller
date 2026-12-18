@@ -29,7 +29,8 @@ dependencies = [
     'joblib',
     'scikit-image',
     'multiprocess',
-    'opencv-python'
+    'opencv-python',
+    'tqdm'
 ]
 
 [build-system]

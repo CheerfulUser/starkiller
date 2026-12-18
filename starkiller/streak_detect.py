@@ -696,12 +696,13 @@ def find_streaks(image, nsigma=6.0, angle_step=0.5, min_length=0.4, max_width=15
                     on_ = img[seg_ & (np.abs(dist) <= max(width/2, 1.5))]
                     sides = [img[seg_ & (dist > lo_) & (dist <= hi_)] for lo_, hi_ in ((-offs - 3, -offs), (offs, offs + 3))]
                     if len(on_) < 4 or min(len(q) for q in sides) < 4: continue
-                    noise = 1.2533*sigma*np.sqrt(1/len(on_) + 1/min(len(q) for q in sides))
+                    noise = 1.2533*sigma*np.sqrt(1/len(on_) + 0.25*(1/len(sides[0]) + 1/len(sides[1])))
                     rises.append((np.median(on_) - 0.5*sum(np.median(q) for q in sides))/noise)     # the mean of the two sides takes out a gradient
                     worst = min(worst, rises[-1])
                 entry['min_rise_sigma'] = float(worst); entry['rises'] = [round(float(v), 1) for v in rises]
                 # one piece may fail: a streak can end there, or meet the field edge or a star
-                entry['above_surroundings'] = bool(len(rises) < 3 or sorted(rises)[1] >= min_rise)
+                eff_rise = min_rise*min(nsigma/6.0, 1.0)
+                entry['above_surroundings'] = bool(len(rises) < 3 or sorted(rises)[1] >= eff_rise)
                 keep &= entry['above_surroundings']
             if keep and bands is not None:
                 on = (np.abs(dist) <= max(width/2, 1.5)) & valid
@@ -800,20 +801,101 @@ def saturated_bands(img, level=0.97, min_length=100, min_elong=4.0, edge=12):
     return out
 
 
-def streak_length(valid, m, c, step=0.25):
+def clip_line_to_field(shape, angle=None, rho=None, m=None, c=None, valid=None, step=0.25):
     """
-    Length in pixels of the line ``y = m x + c`` that lies on valid pixels.
+    Analytic intersection and valid-pixel chord of a line across an image.
 
-    ``valid`` is a 2d bool array (True where the image has data). The line is
-    walked in ``step``-pixel steps. Returns ``(length on valid pixels, length
-    inside the image frame)``; the first, times the pixel scale and divided
-    by the object's angular rate, is the time it spent in the field.
+    Accepts either Hesse form ``(angle, rho)`` (degrees from the x axis and
+    signed perpendicular offset in pixels from the image centre) or
+    ``(m, c)`` (``y = m x + c``). Works at every angle, including vertical
+    lines (``|angle| = 90``).
+
+    Returns a dict with ``in_frame``, ``angle``, ``rho``, ``m``, ``c``,
+    ``frame_center`` ``(x, y)``, ``frame_length``, ``center`` ``(x, y)`` of
+    the valid span, ``span_length`` (modelled trail length between the first
+    and last valid pixels on the line), ``valid_length`` (arc length sitting
+    on valid pixels, excluding interior gaps), and ``endpoints``
+    ``((x0, y0), (x1, y1))`` of the valid span.
     """
-    ny, nx = valid.shape
-    if abs(m) <= 1: x = np.arange(0, nx - 1, step/np.hypot(1, m)); y = m*x + c
-    else: y = np.arange(0, ny - 1, step/np.hypot(1, 1/m)); x = (y - c)/m
-    inside = (x >= 0) & (x <= nx - 1) & (y >= 0) & (y <= ny - 1); xi, yi = np.rint(x[inside]).astype(int), np.rint(y[inside]).astype(int)
-    return float(valid[yi, xi].sum()*step), float(inside.sum()*step)
+    ny, nx = shape
+    x0 = (nx - 1)/2.0; y0 = (ny - 1)/2.0
+    if angle is None or rho is None:
+        m_val = float(m)
+        c_val = float(c)
+        angle = float(np.degrees(np.arctan(m_val)))
+        ar = np.radians(angle)
+        rho = float((m_val*x0 + c_val - y0)*np.cos(ar))
+    else:
+        angle = float(angle)
+        rho = float(rho)
+        ar = np.radians(angle)
+        if abs(np.cos(ar)) > 1e-8:
+            m_val = float(np.tan(ar))
+            c_val = float(y0 + rho/np.cos(ar) - m_val*x0)
+        else:
+            m_val = float(np.sign(np.sin(ar))*1e12)
+            c_val = float(y0 - m_val*(x0 - rho*np.sin(ar)))
+    ux = float(np.cos(ar)); uy = float(np.sin(ar))
+    px = x0 - rho*uy; py = y0 + rho*ux
+    s_lo, s_hi = -np.inf, np.inf
+    for p, u, lo_b, hi_b in ((px, ux, -0.5, nx - 0.5), (py, uy, -0.5, ny - 0.5)):
+        if abs(u) > 1e-12:
+            t0 = (lo_b - p)/u; t1 = (hi_b - p)/u
+            s_lo = max(s_lo, min(t0, t1))
+            s_hi = min(s_hi, max(t0, t1))
+        elif not (lo_b <= p <= hi_b):
+            s_lo, s_hi = 1.0, -1.0
+    if not (np.isfinite(s_lo) and np.isfinite(s_hi) and s_hi > s_lo):
+        return dict(in_frame=False, angle=angle, rho=rho, m=m_val, c=c_val,
+                    frame_center=(px, py), frame_length=0.0, center=(px, py),
+                    span_length=0.0, valid_length=0.0, endpoints=((px, py), (px, py)))
+    frame_length = float(s_hi - s_lo)
+    s_fmid = 0.5*(s_lo + s_hi)
+    f_center = (float(px + s_fmid*ux), float(py + s_fmid*uy))
+    f_ends = ((float(px + s_lo*ux), float(py + s_lo*uy)),
+              (float(px + s_hi*ux), float(py + s_hi*uy)))
+    if valid is None:
+        return dict(in_frame=True, angle=angle, rho=rho, m=m_val, c=c_val,
+                    frame_center=f_center, frame_length=frame_length, center=f_center,
+                    span_length=frame_length, valid_length=frame_length, endpoints=f_ends)
+    valid_arr = np.asarray(valid, dtype=bool)
+    n_pts = max(int(np.ceil(frame_length/step)), 1)
+    ds = frame_length/n_pts
+    ss = s_lo + (np.arange(n_pts) + 0.5)*ds
+    xs = px + ss*ux; ys = py + ss*uy
+    in_pix = (xs >= -0.5) & (xs < nx - 0.5) & (ys >= -0.5) & (ys < ny - 0.5)
+    xi = np.clip(np.rint(xs).astype(int), 0, nx - 1)
+    yi = np.clip(np.rint(ys).astype(int), 0, ny - 1)
+    on = in_pix & valid_arr[yi, xi]
+    valid_length = float(on.sum()*ds)
+    if not on.any():
+        return dict(in_frame=True, angle=angle, rho=rho, m=m_val, c=c_val,
+                    frame_center=f_center, frame_length=frame_length, center=f_center,
+                    span_length=0.0, valid_length=0.0, endpoints=f_ends)
+    idx = np.flatnonzero(on)
+    sv_lo = float(ss[idx[0]] - 0.5*ds)
+    sv_hi = float(ss[idx[-1]] + 0.5*ds)
+    span_length = float(sv_hi - sv_lo)
+    sv_mid = 0.5*(sv_lo + sv_hi)
+    v_center = (float(px + sv_mid*ux), float(py + sv_mid*uy))
+    v_ends = ((float(px + sv_lo*ux), float(py + sv_lo*uy)),
+              (float(px + sv_hi*ux), float(py + sv_hi*uy)))
+    return dict(in_frame=True, angle=angle, rho=rho, m=m_val, c=c_val,
+                frame_center=f_center, frame_length=frame_length, center=v_center,
+                span_length=span_length, valid_length=valid_length, endpoints=v_ends)
+
+
+def streak_length(valid, m=None, c=None, step=0.25, angle=None, rho=None):
+    """
+    Length in pixels of a streak line that lies on valid pixels.
+
+    Accepts either ``(m, c)`` for ``y = m x + c`` or Hesse ``(angle, rho)``.
+    Returns ``(length on valid pixels, length inside the image frame)``; the
+    first, times the pixel scale and divided by the object's angular rate, is
+    the time it spent in the field.
+    """
+    info = clip_line_to_field(valid.shape, angle=angle, rho=rho, m=m, c=c, valid=valid, step=step)
+    return info['valid_length'], info['frame_length']
 
 
 def streak_coefficients(streaks):

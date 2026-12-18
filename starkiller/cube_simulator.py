@@ -162,32 +162,31 @@ class cube_simulator():
         self.all_psfs = np.nansum(self.seeds,axis=0)
 
     def _create_satellite_seeds(self):
-        """Create supersampled PSF seed images for each satellite streak and store them in ``self.satellite_seeds``, updating ``self.all_psfs``."""
-        seeds = []
-        x = self.satellite.satcat.x.values
-        y = self.satellite.satcat.y.values
-        for i in range(len(x)):
-            xind = np.argmin(abs(self.X - x[i]))
-            yind = np.argmin(abs(self.Y - y[i]))
-            s = np.zeros_like(self.Sim) 
-            s[yind,xind] = 1
-            psf = self.satellite.sat_psfs[i]
-            s = signal.fftconvolve(s,psf.longPSF,mode='same')
-            s = downSample2d(s,self.repFact)
-            s = s / np.nansum(s)
-            seeds += [s]
-        #self.Seeds = np.array(Seeds)
-        self.satellite_seeds = np.array(seeds)
-        
-        # remove buffer
-        self.satellite_seeds = self.satellite_seeds[:,self.padding:-self.padding,self.padding:-self.padding]
-
-        if self.all_psfs is not None:
-            #*appends the sat psf seeds to the stellar ones if they exist
-            self.all_psfs = np.append(self.all_psfs, np.nansum(self.satellite_seeds, axis=0))
+        """Create 2D footprint seeds for each satellite streak and update ``self.all_psfs``."""
+        if hasattr(self.satellite, '_streak_model'):
+            seeds = [self.satellite._streak_model(i) for i in range(len(self.satellite.satcat))]
+            self.satellite_seeds = np.array(seeds) if len(seeds) else np.zeros((0, self.sim.shape[-2], self.sim.shape[-1]))
         else:
-            #* just makes the sat ones. 
-            self.all_psfs = np.nansum(self.satellite_seeds, axis=0)
+            seeds = []
+            x = self.satellite.satcat.x.values
+            y = self.satellite.satcat.y.values
+            for i in range(len(x)):
+                xind = np.argmin(abs(self.X - x[i]))
+                yind = np.argmin(abs(self.Y - y[i]))
+                s = np.zeros_like(self.Sim)
+                s[yind,xind] = 1
+                psf = self.satellite.sat_psfs[i]
+                s = signal.fftconvolve(s,psf.longPSF,mode='same')
+                s = downSample2d(s,self.repFact)
+                s = s / np.nansum(s)
+                seeds += [s]
+            self.satellite_seeds = np.array(seeds)[:,self.padding:-self.padding,self.padding:-self.padding]
+
+        sat_sum = np.nansum(self.satellite_seeds, axis=0) if len(self.satellite_seeds) else np.zeros(self.sim.shape[-2:])
+        if self.all_psfs is not None:
+            self.all_psfs = self.all_psfs + sat_sum
+        else:
+            self.all_psfs = sat_sum
 
         
     def mag_image(self):
@@ -212,8 +211,12 @@ class cube_simulator():
         if kill_stars:
             # seeds: (n_src, ny, nx), flux: (n_src, n_lam) → sim: (n_lam, ny, nx)
             self.sim += np.einsum('iyx,il->lyx', self.seeds, flux)
-        if self.satellite is not None:
-            self.sim += np.einsum('iyx,il->lyx', self.satellite_seeds, self.satellite.sat_fluxes)
+        if self.satellite is not None and len(self.satellite.sat_fluxes) > 0:
+            if hasattr(self.satellite, '_streak_cube_model') and self.sim.ndim == 3:
+                for i in range(len(self.satellite.sat_fluxes)):
+                    self.sim += self.satellite._streak_cube_model(i, self.satellite.sat_fluxes[i])
+            else:
+                self.sim += np.einsum('iyx,il->lyx', self.satellite_seeds, self.satellite.sat_fluxes)
 
     def make_weights(self,weights):
         """

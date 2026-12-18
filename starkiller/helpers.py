@@ -28,8 +28,7 @@ from astropy.stats import sigma_clipped_stats
 from scipy import signal
 from scipy.interpolate import interp1d
 
-from astroquery.vizier import Vizier
-from tqdm.notebook import trange, tqdm
+from tqdm.auto import trange, tqdm
 
 import os
 package_directory = os.path.dirname(os.path.abspath(__file__)) + '/'
@@ -293,7 +292,7 @@ def get_star_cuts(x_length,y_length,image,cat,norm=False):
     good = []
     
     for i in range(len(x)):
-        c = image[int(y[i]-y_length):int(y[i]+y_length+1), int(x[i]-x_length):int(x[i]+x_length+1)]  #! could get here and them not be ints, unsure how... (ble)
+        c = image[int(y[i]-y_length):int(y[i]+y_length+1), int(x[i]-x_length):int(x[i]+x_length+1)]
         
         my,mx = np.where(np.nanmax(c) == c)
         star_cuts += [c]
@@ -1973,7 +1972,7 @@ def wavelength_stats(cube, diffCube, lams, seed, slope, shift:int=10, plotting:b
 
         ax[0].set(ylim = (-meanLim,meanLim),xlim=plotxLim, ylabel = "Means")
         ax[1].set(ylim = (-medLim, medLim), ylabel = "Medians")
-        ax[2].set(ylim = (0,stdLim), ylabel = "Stds", xlabel=f"Wavelength ($\AA$)")
+        ax[2].set(ylim = (0,stdLim), ylabel = "Stds", xlabel=r"Wavelength ($\AA$)")
 
         #* Each other set is optional
         if plotIm:

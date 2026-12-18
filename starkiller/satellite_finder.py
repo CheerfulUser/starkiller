@@ -6,6 +6,7 @@ median-collapsed image of a datacube using morphological dilation, Canny edge
 detection, and a Hough transform.  Detected streaks are validated, modelled
 with a satellite PSF, and their spectra extracted along the trail.
 """
+import os
 import numpy as np
 import cv2
 from copy import deepcopy
@@ -25,7 +26,8 @@ class sat_killer():
     def __init__(self,cube,psf,wavelength=None,sat_thickness=17,sat_sigma=3.0,
                  savename=None,y_close=5,angle_close=2,dist_close=10,num_cores=5,run=True,scint_psf=False,fit_profile=False,
                  block_labels=None,mask_sources=True,detector='radon',detect_sigma=6.0,grid_angle=None,
-                 time_series=True,series_length=None,check_length=None,shared_floor=True,chromatic_psf=True):
+                 time_series=True,series_length=None,check_length=None,shared_floor=True,chromatic_psf=True,
+                 plot=False):
         """
         Initialise the satellite detection pipeline and optionally run it immediately.
 
@@ -119,50 +121,24 @@ class sat_killer():
         self.shared_floor = shared_floor
         self.chromatic_psf = chromatic_psf
         self.detect_sigma = detect_sigma
+        self.plot = plot
         self.streak_info = []
         self.cube = cube
         self.star_psf = psf
-        self.thickness = sat_thickness #TODO ble thinks this should be dynamically set. Maybe with the PSF thickness
+        self.thickness = sat_thickness
         self.savename = savename
-        #self.y_close = y_close
-        #self.angle_close = angle_close
+        self.y_close = y_close
+        self.angle_close = angle_close
+        self.dist_close = dist_close
         self.num_cores = num_cores
         self.wavelength = wavelength
         self.streak_coef = []
         self.rotPlot = False
 
         if run:
-            
-            
-            #* different bounds to iterate over 
-
-            #! should really only do this if there is a known satellite
-            #* the scaling wasn't the issue. 
-            # mins = [1,2,5,10,16]
-            # maxs = [99,98,95,90,84] 
-            # for minP in mins:  
-            #     if len(self.streak_coef) > 0:
-            #             break #if it is here, a streak has been detected.   
-            #     for maxP in maxs:
-            #         self._make_image(minPer=minP, maxPer=maxP)
-            #         self.__detection_funcs(sat_sigma)
-            #         if len(self.streak_coef) > 0:
-            #             print(f"The minP is {minP} and the maxP is {maxP}")
-            #             break #if it is here, a streak has been detected. 
-            #         else:
-            #             print(f"This min/max pair did not work ({minP}, {maxP})")
-
-
-            minP=1
-            maxP=98
-
+            minP = 1
+            maxP = 98
             self._make_image(minPer=minP, maxPer=maxP)
-                                    # #* (ble) Looks like these are also done in __detection_funcs()
-                                    # self._set_threshold(sat_sigma)
-                                    # self._dilate()
-                                    # self._edges()
-                                    # self._lines()
-                                    # #* ^ 
             self.__detection_funcs(sat_sigma)
 
             if len(self.streak_coef) > 0:
@@ -172,62 +148,62 @@ class sat_killer():
                     self.make_satellite_psf()
                     self._fit_spec()
 
+    def _save_fig_path(self, filename):
+        """Resolve a diagnostic figure path from ``self.savename``, or None if saving is disabled."""
+        if self.savename is None:
+            return None
+        s = str(self.savename)
+        if os.path.isdir(s) or s.endswith('/') or s.endswith(os.sep):
+            return os.path.join(s, filename)
+        low = s.lower()
+        if low.endswith(('.png', '.pdf', '.jpg', '.jpeg', '.svg')):
+            if filename == 'sat_lines.png':
+                return s
+            root, ext = os.path.splitext(s)
+            stem = os.path.splitext(filename)[0]
+            return f"{root}_{stem}{ext}"
+        return f"{s}_{filename}"
+
+    def _valid_footprint(self):
+        """Boolean mask of valid in-field spaxels."""
+        if self.cube is not None and np.ndim(self.cube) == 3:
+            return np.isfinite(self.cube).any(axis=0)
+        img = getattr(self, 'unaltered_image', getattr(self, 'image', None))
+        if img is None:
+            return None
+        return np.isfinite(img) & (img != 0)
+
     def _make_image(self, minPer:float=2.0,maxPer:float=98.0):
         """
-        Makes a 'quicklook like' image
-
-        Parameters
-        ----------
-
-            minPer: float, optional
-                The lower bound percentile cutoff. Default is 2.0
-
-            maxPer
-                The upper bound percentile cutoff. Default is 98.0
+        Build a percentile-clipped quicklook image while keeping the raw median image in ``self.unaltered_image``.
         """
-        
-        #* how rri did it, which was struggling to catch streaks
-        # image = np.nanmedian(self.cube,axis=0)
-        # self.image = image - np.nanmedian(image)
+        image = np.nanmedian(self.cube, axis=0)
+        self.unaltered_image = np.array(image, dtype=float, copy=True)
 
-        #*ble, to make it more like a quicklook, which we know works for streak detection
-        image = np.nanmedian(self.cube, axis = 0)
+        work = np.array(image, dtype=float, copy=True)
+        vmin = float(np.nanpercentile(work, minPer).round(2))
+        vmax = float(np.nanpercentile(work, maxPer).round(2))
+        work[work >= vmax] = vmax
+        work[work <= vmin] = vmin
 
-        self.unaltered_image = deepcopy(image)
+        denom = max(vmax - vmin, 1e-12)
+        work = 255.0*(work - vmin)/denom
+        work = np.where(np.isfinite(work), work, 0.0)
+        self.image = work
 
-        #*Sets `quicklook-like` bounds, and applies them to the image
-        vmin = np.nanpercentile(image, minPer).round(2) 
-        vmax = np.nanpercentile(image, maxPer).round(2)
-        image[image>=vmax] = vmax
-        image[image<=vmin] = vmin
-
-        image = image-vmin #*should make lowest Val 0
-        image = 255*(image/(vmax-vmin)) #*should make the range (0,255), like an 8-bit image
-        image = np.where(np.isfinite(image), image, 0) #*turns any nans into 0s, to keep image finite everywhere
-
-        self.image = image
-
-        #*Check to make sure the image was made when a line could be seen. 
-        fig,  ax = plt.subplots()
-        ax.imshow(image, origin="lower", cmap="gray")
-        if self.savename is not None:
-            fig.savefig(f"{self.savename}sat_image.png")
-        else:
-            fig.savefig(f"./sat_image_{maxPer}_{minPer}.png")
-        
-        # fig1, ax1 = plt.subplots()
-        # ax1.imshow(self.unaltered_image, origin="lower", cmap="gray")
+        out = self._save_fig_path('sat_image.png')
+        if self.plot or out is not None:
+            fig, ax = plt.subplots()
+            ax.imshow(work, origin='lower', cmap='gray')
+            if out is not None:
+                fig.savefig(out)
 
 
     
     def _set_threshold(self,sigma):
         """Set ``self.threshold`` to the sigma-clipped image mean plus ``sigma`` times the standard deviation."""
         mean, med, std = sigma_clipped_stats(self.image)
-        self.threshold = mean + sigma*std  #! This can easily be > max of image
-        #! with default sat_sigma = 10, a std of ~20 can blow past the 255 upper bound with a modest mean around 50.
-        #! If std is >25, it is going to zero the gray image out. 
-        #! (ble) 
-        #* Have changed default sat_sigma to 3.0, and added it as a optional input to starkiller as well 
+        self.threshold = mean + sigma*std
 
     def _detected(self):
         """Set ``self.satellite`` and ``self.sat_num`` based on whether any streaks were found in ``self.streak_coef``."""
@@ -250,7 +226,7 @@ class sat_killer():
         dilated = cv2.dilate(arr, kernel, iterations=1)
         dilated[dilated<10]  = 0
         # set all non-zero values in the dilated array that are not connected to other non-zero values to zero
-        arr[(arr != 0) & (dilated == 0)] = 0 #? This is never used? (ble)
+        arr[(arr != 0) & (dilated == 0)] = 0
 
         d = (dilated > 0) * 1
         self.gray = (d*255/np.max(d)).astype('uint8')
@@ -392,58 +368,8 @@ class sat_killer():
 
     def __lc_variation_test(self,variation_frac=0.2):
         """
-        Checks for variation along the streak, and requires it to be lower than a bound (variation_frac) (rri/ble)
-
-        Parameters
-        ----------
-            variation_frac: float, optional
-                The maximum allowed variation along a candiate streak. Should be 0<variation_frac<1, default 0.2
-
-        Returns
-        -------
-            Nothing, but changes self.streak_coef based on the results of the check  
+        Checks for variation along the streak, and requires it to be lower than ``variation_frac``.
         """
-        
-        good = []
-        for c in self.streak_coef:
-            xx = np.arange(0,self.image.shape[1],1)
-            yy = xx*c[0] + c[1]
-            yy = (yy+0.5).astype(int)
-            ind = (yy > 0) & (yy < self.image.shape[0])
-            lc = self.image[yy[ind],xx[ind]] #! if image angled, the streak can be to short, and therefore the median is low, but a largeish fraction is still streak (ble) 
-
-            # lc = lc[np.where(lc!=2)]  #*This should fix the above, as 2 is never (well, it shouldn't be) anywhere in frame (ble)
-            lc = lc[np.where(lc>2.0)]
-
-            mean, med, std = sigma_clipped_stats(lc)
-            if std == 0:
-                std = 1
-            if std > 30:
-                std = 30
-            var = abs(lc - med)
-            frac = np.sum(var >= 3*std) / len(lc)
-            # print(f"frac is {frac}")  
-            if frac < variation_frac:
-                good += [True]
-            else:
-                good += [False]
-        self.streak_coef = self.streak_coef[good]
-
-    def __lc_stars_vetting(self,sigma=2):
-        """
-        Checks for strings of stars. The streaks median value must be more than the image median plus sigma* the image std. (rri/ble)
-
-            Parameters
-            ----------
-
-            sigma: float, optional
-                The number of standard deviations above the median the streak should satisfy. Default 2. 
-
-            Returns
-            -------
-                Nothing, but modifies self.streak_coef
-        """
-        
         good = []
         for c in self.streak_coef:
             xx = np.arange(0,self.image.shape[1],1)
@@ -451,162 +377,266 @@ class sat_killer():
             yy = (yy+0.5).astype(int)
             ind = (yy > 0) & (yy < self.image.shape[0])
             lc = self.image[yy[ind],xx[ind]]
-            # lc = lc[np.where(lc!=2)] #* Same as in __lc_varitaion_test()  (ble)
             lc = lc[np.where(lc>2.0)]
+            if len(lc) == 0:
+                good += [False]
+                continue
+            mean, med, std = sigma_clipped_stats(lc)
+            if std == 0:
+                std = 1
+            if std > 30:
+                std = 30
+            var = abs(lc - med)
+            frac = np.sum(var >= 3*std) / len(lc)
+            good += [bool(frac < variation_frac)]
+        self.streak_coef = self.streak_coef[good]
+
+    def __lc_stars_vetting(self,sigma=2):
+        """
+        Checks for strings of stars: the streak median must exceed the image median plus ``sigma`` times the image std.
+        """
+        good = []
+        for c in self.streak_coef:
+            xx = np.arange(0,self.image.shape[1],1)
+            yy = xx*c[0] + c[1]
+            yy = (yy+0.5).astype(int)
+            ind = (yy > 0) & (yy < self.image.shape[0])
+            lc = self.image[yy[ind],xx[ind]]
+            lc = lc[np.where(lc>2.0)]
+            if len(lc) == 0:
+                good += [False]
+                continue
             mean, med, std = sigma_clipped_stats(lc)
             pmean, pmed, pstd = sigma_clipped_stats(self.image,maxiters=20)
-            cond = med > pmed + sigma*pstd
-            if cond:
-                good += [True]
-            else:
-                good += [False]
+            good += [bool(med > pmed + sigma*pstd)]
         self.streak_coef = self.streak_coef[good]
-        
-
 
     def plot_lines(self):
         """
         Overlay detected streak trajectories on the quicklook image.
-
-        Each streak stored in ``self.streak_coef`` is drawn as a dashed coloured
-        line on a greyscale rendering of ``self.image``.  A legend labels each
-        streak as 'Sat N'.
         """
+        from .streak_detect import clip_line_to_field
         plt.figure()
         plt.imshow(self.image,origin='lower',cmap='gray',vmin=np.nanpercentile(self.image,16),vmax=np.nanpercentile(self.image,95))
-        #for line in self.lines:
-        #   x1, y1, x2, y2 = line[0]
-        #   plt.plot([x1,x2],[y1,y2],'C1')
-        counter = 1
-        for c in self.streak_coef:
-            xx = np.arange(0,self.image.shape[1],0.5)
-            yy = xx*c[0] + c[1]
-            plt.plot(xx,yy,f'C{counter}--',label=f'Sat {counter}')
-            counter += 1
+        for k, c in enumerate(self.streak_coef):
+            info = self._line_geometry(k, valid=None)
+            (x0, y0), (x1, y1) = info['endpoints']
+            plt.plot([x0, x1], [y0, y1], f'C{k+1}--', label=f'Sat {k+1}')
         plt.legend()
-        plt.ylim(-0.5,self.image.shape[0]+0.5) #*y is 0 in shape (ble)
-        
+        plt.xlim(-0.5, self.image.shape[1]-0.5)
+        plt.ylim(-0.5, self.image.shape[0]-0.5)
+
+    def _line_geometry(self, idx, valid=None):
+        """Analytic geometry of streak ``idx`` across the image and valid footprint."""
+        from .streak_detect import clip_line_to_field
+        c = self.streak_coef[idx]
+        ang = None; rho = None
+        hesse = getattr(self, '_streak_hesse', None)
+        if hesse is not None and idx < len(hesse) and hesse[idx] is not None:
+            ang, rho = hesse[idx]
+        elif idx < len(self.streak_info):
+            si = self.streak_info[idx]
+            if ('angle' in si) and ('rho' in si) and np.allclose([si['m'], si['c']], c, rtol=1e-4, atol=1e-3):
+                ang, rho = si['angle'], si['rho']
+        return clip_line_to_field(self.image.shape, angle=ang, rho=rho, m=c[0], c=c[1], valid=valid)
+
     def _find_center(self):
-        """Finds the centers of the detected streaks (rri/ble)"""
-        
+        """Compute centres, angles, and in-field trail lengths of all detected streaks."""
+        valid = self._valid_footprint()
+        widths_det = np.atleast_1d(getattr(self, 'streak_widths', []))
         centers = []
         lengths = []
+        valid_lengths = []
+        frame_lengths = []
         angles = []
+        rhos = []
         cut_dims = []
-        for c in self.streak_coef:
-            # print("c:", c)
-            xx = np.arange(0,self.image.shape[1],0.5)
-            yy = xx*c[0] + c[1]
-            ind = (yy >= 0) & (yy <= self.image.shape[0]) #*ble added = to inequality, so lines on edges were detected. They should get droped later. 
-            yy = yy[ind]; xx = xx[ind]
-            # print("xx,yy:",xx, yy)
-            centers += [[np.nanmean(xx),np.nanmean(yy)]]
-            lengths += [np.sqrt((xx[0]-xx[-1])**2 + (yy[0] - yy[-1])**2)]
-            angles += [np.arctan2(yy[-1] - yy[0], xx[-1] - xx[0]) * 180 / np.pi]
-            cut_dims += [[abs(xx[0] - xx[-1])/2,abs(yy[0]-yy[-1])/2]]
-        self.centers = np.array(centers)
-        self.lengths = np.array(lengths)
-        self.angles = np.array(angles)
-        self.cut_dims = (np.array(cut_dims) * 1.5).astype(int) #! divide by 2, multiply by 1.5??? (ble)
-        # a near horizontal or vertical streak spans almost nothing in one
-        # axis, so keep room for the full width of the streak and some sky
-        widths = np.atleast_1d(getattr(self,'streak_widths',[]))
-        min_half = int(max(30, 8*np.nanmax(widths))) if len(widths) > 0 else 30
-        self.cut_dims = np.maximum(self.cut_dims, min_half)
-        
-        # print("centers:",self.centers)
+        keep_idx = []
+        for k in range(len(self.streak_coef)):
+            info = self._line_geometry(k, valid=valid)
+            if (not info['in_frame']) or (info['span_length'] <= 0):
+                continue
+            keep_idx.append(k)
+            xc, yc = info['center']
+            w_k = float(widths_det[k]) if (k < len(widths_det) and np.isfinite(widths_det[k])) else 3.0
+            end_pad = max(16.0, 4.0*w_k)
+            margin = max(25.0, 6.0*w_k)
+            model_len = info['span_length'] + 2.0*end_pad
+            ar = np.radians(info['angle'])
+            hx = 0.5*model_len*abs(np.cos(ar)) + margin
+            hy = 0.5*model_len*abs(np.sin(ar)) + margin
+            centers.append([xc, yc])
+            lengths.append(model_len)
+            valid_lengths.append(info['valid_length'])
+            frame_lengths.append(info['frame_length'])
+            angles.append(info['angle'])
+            rhos.append(info['rho'])
+            cut_dims.append([hx, hy])
 
-        satcat = pd.DataFrame([])
-        satcat['xint'] = self.centers[:,0].astype(int)
-        satcat['yint'] = self.centers[:,1].astype(int)
+        if len(keep_idx) < len(self.streak_coef):
+            self.streak_coef = self.streak_coef[keep_idx]
+            if len(self.streak_info) >= max(keep_idx, default=-1) + 1:
+                self.streak_info = [self.streak_info[k] for k in keep_idx]
+            if hasattr(self, 'optParams') and len(self.optParams) >= max(keep_idx, default=-1) + 1:
+                self.optParams = [self.optParams[k] for k in keep_idx]
+            if hasattr(self, 'streak_widths') and len(self.streak_widths) >= max(keep_idx, default=-1) + 1:
+                self.streak_widths = [self.streak_widths[k] for k in keep_idx]
+            if hasattr(self, '_streak_hesse') and self._streak_hesse is not None:
+                self._streak_hesse = [self._streak_hesse[k] for k in keep_idx]
+
+        if len(centers) == 0:
+            self.centers = np.zeros((0, 2))
+            self.lengths = np.zeros(0)
+            self.valid_lengths = np.zeros(0)
+            self.frame_lengths = np.zeros(0)
+            self.angles = np.zeros(0)
+            self.cut_dims = np.zeros((0, 2), dtype=int)
+            self.satcat = pd.DataFrame(columns=['xint', 'yint', 'xcen', 'ycen', 'angle', 'rho', 'm', 'c',
+                                                'model_length_px', 'valid_length_px', 'frame_length_px'])
+            return
+
+        self.centers = np.array(centers, dtype=float)
+        self.lengths = np.array(lengths, dtype=float)
+        self.valid_lengths = np.array(valid_lengths, dtype=float)
+        self.frame_lengths = np.array(frame_lengths, dtype=float)
+        self.angles = np.array(angles, dtype=float)
+        self.cut_dims = np.ceil(np.array(cut_dims, dtype=float)).astype(int)
+        widths = np.atleast_1d(getattr(self, 'streak_widths', []))
+        min_half = int(max(30, 8*np.nanmax(widths))) if len(widths) > 0 and np.any(np.isfinite(widths)) else 30
+        self.cut_dims = np.maximum(self.cut_dims, min_half)
+
+        satcat = pd.DataFrame()
+        satcat['xint'] = np.rint(self.centers[:, 0]).astype(int)
+        satcat['yint'] = np.rint(self.centers[:, 1]).astype(int)
+        satcat['xcen'] = self.centers[:, 0]
+        satcat['ycen'] = self.centers[:, 1]
+        satcat['angle'] = self.angles
+        satcat['rho'] = np.array(rhos, dtype=float)
+        satcat['m'] = self.streak_coef[:, 0]
+        satcat['c'] = self.streak_coef[:, 1]
+        satcat['model_length_px'] = self.lengths
+        satcat['valid_length_px'] = self.valid_lengths
+        satcat['frame_length_px'] = self.frame_lengths
         self.satcat = satcat
-        
-    
+
     def make_mask(self,thickness=None):
         """
         Build a binary pixel mask for each detected satellite streak.
-
-        A thick line is drawn along each trajectory in ``self.streak_coef`` and
-        the per-streak binary masks are stored in ``self.mask``.  The union of
-        all masks is stored in ``self.total_mask``.
-
-        Parameters
-        ----------
-        thickness : int or None, optional
-            Width in pixels of the mask line drawn over each streak.  If None,
-            ``self.thickness`` is used. Default is None.
         """
         if thickness is None:
             thickness = self.thickness
-        # create a black image with the same size as the input image
-        # loop through the consolidated lines
+        valid = self._valid_footprint()
         sat_mask = []
-        for c in self.streak_coef:
-            xx = np.arange(0,self.image.shape[1],0.5)
-            yy = xx*c[0] + c[1]
-            ind = (yy > 0) & (yy < self.image.shape[0])
-            yy = yy[ind]; xx = xx[ind]
-            
-            # a fresh array per streak, otherwise every mask is the union of them all
-            mask = np.zeros(self.image.shape,dtype=np.uint8)
-            tmp = cv2.line(mask, (int(xx[0]), int(yy[0])), (int(xx[-1]), int(yy[-1])), 255, thickness=thickness)
-            tmp[tmp > 0] = 1
-            sat_mask += [tmp]
+        for k in range(len(self.streak_coef)):
+            info = self._line_geometry(k, valid=valid)
+            mask = np.zeros(self.image.shape, dtype=np.uint8)
+            if info['in_frame'] and info['span_length'] > 0:
+                (x0, y0), (x1, y1) = info['endpoints']
+                tmp = cv2.line(mask, (int(round(x0)), int(round(y0))),
+                               (int(round(x1)), int(round(y1))), 255, thickness=thickness)
+                tmp[tmp > 0] = 1
+                sat_mask.append(tmp)
+            else:
+                sat_mask.append(mask)
 
-        # The pixels that are covered by the line will have a value of 8 in the mask
-        # You can use this mask to extract the pixels that belong to the lines
-        sat_mask = np.array(sat_mask).astype(int)
         if len(sat_mask) == 0:
-            sat_mask = np.zeros(self.image.shape,dtype=int)
-        
-        self.mask = sat_mask
+            self.mask = np.zeros(self.image.shape, dtype=int)
+            self.total_mask = np.zeros(self.image.shape, dtype=int)
+            return
 
-        tmp = np.nansum(self.mask,axis=0)
+        self.mask = np.array(sat_mask, dtype=int)
+        tmp = np.nansum(self.mask, axis=0)
         tmp[tmp > 0] = 1
         self.total_mask = tmp.astype(int)
-        
+
     def make_satellite_psf(self):
         """
         Construct a trail PSF for each detected satellite streak.
-
-        For every streak in ``self.streak_coef`` a PSF is created whose length,
-        angle, and width are derived from the corresponding entry in
-        ``self.cut_dims``, ``self.angles``, and ``self.lengths``, using the
-        profile type (Gaussian or Moffat) and parameters from ``self.star_psf``.
-        The resulting PSF objects are stored in ``self.sat_psfs``.
         """
         self.sat_psfs = []
+        prof = str(self.star_psf.psf_profile).lower()
         for i in range(self.sat_num):
-            if 'gaussian' in self.star_psf.psf_profile:
+            nx_s = int(self.cut_dims[i, 0]*2 + 1)
+            ny_s = int(self.cut_dims[i, 1]*2 + 1)
+            if 'moffat' in prof:
+                self.sat_psfs.append(create_psf(nx_s, ny_s, angle=self.angles[i],
+                                                length=self.lengths[i],
+                                                alpha=self.star_psf.alpha,
+                                                beta=self.star_psf.beta,
+                                                psf_profile='moffat'))
+            else:
+                self.sat_psfs.append(create_psf(nx_s, ny_s, angle=self.angles[i],
+                                                length=self.lengths[i],
+                                                stddev=self.star_psf.stddev,
+                                                psf_profile='gaussian'))
 
-                #TODO create first, then fit before adding to list. 
-
-                thisPsf= create_psf(self.cut_dims[i,0]*2+1,self.cut_dims[i,1]*2+1,angle = self.angles[i],length = self.lengths[i],stddev=self.star_psf.stddev) #! another multiply by 2 of cutdims. Now we are at 1.5 times the original lenght??? (ble)
-                
-                # thisPsf.fit_psf(np.nanmedian(self.cube, axis=0))
-
-                self.sat_psfs += [thisPsf]
-            elif 'moffat' in self.star_psf.psf_profile:
-                self.sat_psfs += [create_psf(self.cut_dims[i,0]*2+1,self.cut_dims[i,1]*2+1,angle = self.angles[i],
-                                           length = self.lengths[i],alpha=self.star_psf.alpha,beta=self.star_psf.beta)]
-            # elif "moffat_sat" in self.star_psf.psf_profile:
-            #     self.sat_psfs += [[create_psf(self.cut_dims[i,0]*2+1,self.cut_dims[i,1]*2+1,angle = self.angles[i],
-            #                                length = self.lengths[i],alpha=self.star_psf.alpha,beta=self.star_psf.beta)]]
-        
-            
-            
-    def _streak_model(self,i):
-        """Full-frame image of streak ``i`` with unit flux, at its fitted position."""
+    def _streak_basis(self, i):
+        """Full-frame chromatic width-level 2D basis ``(models, which)`` for streak ``i``."""
         psf = self.sat_psfs[i]
-        psf.generate_line_psf(shiftx=psf.source_x,shifty=psf.source_y)
+        ws = getattr(psf, 'width_scale', None)
+        stamp_models, which = psf.width_basis(width_scale=ws)
+        ny, nx = self.cube.shape[1:]
+        hx = int(self.cut_dims[i, 0]); hy = int(self.cut_dims[i, 1])
+        x0 = int(self.satcat['xint'].values[i]) - hx
+        y0 = int(self.satcat['yint'].values[i]) - hy
+        full = np.zeros((len(stamp_models), ny, nx), dtype=float)
+        xa = max(x0, 0); xb = min(x0 + stamp_models.shape[2], nx)
+        ya = max(y0, 0); yb = min(y0 + stamp_models.shape[1], ny)
+        if (xb > xa) and (yb > ya):
+            full[:, ya:yb, xa:xb] = stamp_models[:, ya - y0:yb - y0, xa - x0:xb - x0]
+        return full, which
+
+    def _streak_cube_model(self, i, flux):
+        """Full-frame 3D chromatic model cube ``(n_lam, ny, nx)`` for streak ``i``."""
+        full_models, which = self._streak_basis(i)
+        flux_arr = np.asarray(flux, dtype=float)
+        n_lam = len(flux_arr)
+        if len(full_models) == 1:
+            return full_models[0][np.newaxis]*flux_arr[:, np.newaxis, np.newaxis]
+        W = np.zeros((len(full_models), n_lam), dtype=float)
+        W[which, np.arange(n_lam)] = flux_arr
+        return np.einsum('kyx,kl->lyx', full_models, W)
+
+    def _subtract_streak_from_cutout(self, j, flux_j, target_i, cut):
+        """Subtract streak ``j``'s chromatic model directly from streak ``target_i``'s cutout in place."""
+        psf_j = self.sat_psfs[j]
+        ws_j = getattr(psf_j, 'width_scale', None)
+        models_j, which_j = psf_j.width_basis(width_scale=ws_j)
+        hx_j, hy_j = int(self.cut_dims[j, 0]), int(self.cut_dims[j, 1])
+        xj0 = int(self.satcat['xint'].values[j]) - hx_j
+        yj0 = int(self.satcat['yint'].values[j]) - hy_j
+        hx_i, hy_i = int(self.cut_dims[target_i, 0]), int(self.cut_dims[target_i, 1])
+        xi0 = int(self.satcat['xint'].values[target_i]) - hx_i
+        yi0 = int(self.satcat['yint'].values[target_i]) - hy_i
+        ny, nx = self.cube.shape[1:]
+        xa = max(xj0, xi0, 0); xb = min(xj0 + models_j.shape[2], xi0 + cut.shape[2], nx)
+        ya = max(yj0, yi0, 0); yb = min(yj0 + models_j.shape[1], yi0 + cut.shape[1], ny)
+        if (xb <= xa) or (yb <= ya):
+            return
+        sub_m = models_j[:, ya - yj0:yb - yj0, xa - xj0:xb - xj0]
+        dst = cut[:, ya - yi0:yb - yi0, xa - xi0:xb - xi0]
+        flux_arr = np.asarray(flux_j, dtype=cut.dtype)
+        if len(sub_m) == 1:
+            dst -= sub_m[0].astype(cut.dtype)[np.newaxis]*flux_arr[:, np.newaxis, np.newaxis]
+        else:
+            for k in range(len(sub_m)):
+                sel = which_j == k
+                if np.any(sel):
+                    dst[sel] -= sub_m[k].astype(cut.dtype)[np.newaxis]*flux_arr[sel, np.newaxis, np.newaxis]
+
+    def _streak_model(self, i):
+        """Full-frame white-light image of streak ``i`` with unit flux, at its fitted position."""
+        psf = self.sat_psfs[i]
+        psf.generate_line_psf(shiftx=psf.source_x, shifty=psf.source_y)
         stamp = psf.longpsf.copy()
         psf.generate_line_psf()
-        ny,nx = self.cube.shape[1:]
-        hx = int(self.cut_dims[i,0]); hy = int(self.cut_dims[i,1])
+        ny, nx = self.cube.shape[1:]
+        hx = int(self.cut_dims[i, 0]); hy = int(self.cut_dims[i, 1])
         x0 = int(self.satcat['xint'].values[i]) - hx; y0 = int(self.satcat['yint'].values[i]) - hy
-        model = np.zeros((ny,nx))
-        xa = max(x0,0); xb = min(x0+stamp.shape[1],nx); ya = max(y0,0); yb = min(y0+stamp.shape[0],ny)
-        model[ya:yb,xa:xb] = stamp[ya-y0:yb-y0,xa-x0:xb-x0]
+        model = np.zeros((ny, nx))
+        xa = max(x0, 0); xb = min(x0 + stamp.shape[1], nx); ya = max(y0, 0); yb = min(y0 + stamp.shape[0], ny)
+        if (xb > xa) and (yb > ya):
+            model[ya:yb, xa:xb] = stamp[ya - y0:yb - y0, xa - x0:xb - x0]
         return model
 
     def _source_mask(self,white,psf,nsigma=5.0,max_frac=0.3,min_excess=0.25):
@@ -700,24 +730,27 @@ class sat_killer():
         self.satcat['x'] = 0.0; self.satcat['y'] = 0.0
         self.satcat['xoff'] = 0.0; self.satcat['yoff'] = 0.0
         sat_fluxes = [None]*self.sat_num
+        sat_flux_errs = [None]*self.sat_num
         sat_series = [None]*self.sat_num
         sat_sections = [None]*self.sat_num
         width_trends = [None]*self.sat_num
         self.source_masks = [None]*self.sat_num
-        models = [None]*self.sat_num
         passes = 2 if self.sat_num > 1 else 1
         for n in range(passes):
             for i in range(self.sat_num):
-                cube = self.cube
+                cut = cube_cutout(self.cube,self.satcat.iloc[i],self.cut_dims[i,0],self.cut_dims[i,1])[0]
                 if n > 0:
-                    # remove the other streaks as fitted so far
-                    cube = self.cube - sum(models[j][np.newaxis]*sat_fluxes[j][:,np.newaxis,np.newaxis]
-                                           for j in range(self.sat_num) if j != i)
-                cut = cube_cutout(cube,self.satcat.iloc[i],self.cut_dims[i,0],self.cut_dims[i,1])[0]
+                    cut = np.array(cut, copy=True)
+                    for j in range(self.sat_num):
+                        if j != i and sat_fluxes[j] is not None:
+                            self._subtract_streak_from_cutout(j, sat_fluxes[j], i, cut)
                 psf = self.sat_psfs[i]
 
                 if n == 0:
                     psf.sat_psf_from_opt_params(self.optParams[i])
+                if self.fit_profile or self.scint_psf:
+                    psf.wander_nodes = None; psf.wander_offsets = None
+                    psf.trail_nodes = None; psf.trail_weights = None
                 if self.mask_sources:
                     # stars under or beside the streak would otherwise be taken
                     # as satellite light, so leave them out of every fit
@@ -753,14 +786,17 @@ class sat_killer():
                                          self.cut_dims[i,0],self.cut_dims[i,1])[0][0]
                     labcut = np.where(np.isfinite(labcut),labcut,-1).astype(int)
                 wscale = None
-                if self.chromatic_psf and (n == passes-1):
+                if self.chromatic_psf:
                     # seeing is sharper in the red: let the PSF width follow wavelength
                     psf.source_x = xoff; psf.source_y = yoff
-                    wscale = psf.fit_width_trend(cut,self.wavelength)
+                    wscale = psf.fit_width_trend(cut,self.wavelength,labels=labcut)
                     psf.source_x = xoff; psf.source_y = yoff
                     width_trends[i] = psf.width_trend
-                flux,res = psf.psf_flux_cube(cut,labels=labcut,width_scale=wscale)
+                else:
+                    psf.width_scale = None
+                flux,res = psf.psf_flux_cube(cut,labels=labcut,width_scale=wscale,return_residual=False)
                 sat_fluxes[i] = np.array(flux)
+                sat_flux_errs[i] = np.array(psf.flux_err)
                 if self.time_series and (n == passes-1):
                     psf.source_x = xoff; psf.source_y = yoff
                     ser = dict(psf.fit_light_curve(cut,node_spacing=self.series_length,labels=labcut))
@@ -779,14 +815,28 @@ class sat_killer():
                     sec['y'] = sec['y'] - 0.5 + int(self.satcat['yint'].values[i]) - int(self.cut_dims[i,1])
                     sat_sections[i] = sec
                 psf.source_x = xoff; psf.source_y = yoff
-                if passes > 1:
-                    models[i] = self._streak_model(i)
 
-                self.satcat.loc[self.satcat.index[i],'x'] = self.satcat['xint'].values[i] + xoff
-                self.satcat.loc[self.satcat.index[i],'y'] = self.satcat['yint'].values[i] + yoff
+                xf = float(self.satcat['xint'].values[i] + xoff)
+                yf = float(self.satcat['yint'].values[i] + yoff)
+                self.angles[i] = float(psf.angle)
+                self.satcat.loc[self.satcat.index[i],'x'] = xf
+                self.satcat.loc[self.satcat.index[i],'y'] = yf
                 self.satcat.loc[self.satcat.index[i],'xoff'] = xoff
                 self.satcat.loc[self.satcat.index[i],'yoff'] = yoff
-        self.sat_fluxes = np.array(sat_fluxes) #* 1e-20
+                self.satcat.loc[self.satcat.index[i],'angle'] = float(psf.angle)
+                ar = np.radians(psf.angle)
+                ny_im, nx_im = self.cube.shape[1:]
+                rho_fit = float(-(xf - (nx_im - 1)/2.0)*np.sin(ar) + (yf - (ny_im - 1)/2.0)*np.cos(ar))
+                self.satcat.loc[self.satcat.index[i],'rho'] = rho_fit
+                if abs(np.cos(ar)) > 1e-8:
+                    m_fit = float(np.tan(ar))
+                    c_fit = float(yf - m_fit*xf)
+                    self.streak_coef[i, 0] = m_fit
+                    self.streak_coef[i, 1] = c_fit
+                    self.satcat.loc[self.satcat.index[i],'m'] = m_fit
+                    self.satcat.loc[self.satcat.index[i],'c'] = c_fit
+        self.sat_fluxes = np.array(sat_fluxes)
+        self.sat_flux_errs = np.array(sat_flux_errs)
         # time series: light curve of each streak at each wavelength
         self.sat_series = sat_series
         self.sat_sections = sat_sections
@@ -879,57 +929,20 @@ class sat_killer():
 
     def streak_in_image_dims(self, reqLenIn:int=10):
         """
-        Checks to see if the streak in inside the the image dimensions (ble)
-
-        Parameters
-        ----------
-            reqLenIn: int, optional
-                The number of points of the streak inside the image, default 10. Its a magic number 
+        Check that each detected streak intersects the image dimensions.
         """
+        from .streak_detect import clip_line_to_field
         oldCoefs = self.streak_coef
         toDrop = []
-        if len(oldCoefs)>0:
+        if len(oldCoefs) > 0:
             for i, coef in enumerate(oldCoefs):
-                shape = self.image.shape #! Had shapes the wrong way around. 1 is x, 0 is y. 
-                xs = np.linspace(0,shape[1],4*shape[0])
-                ys = coef[0]*xs +coef[1]
-                
-                inFrame = ys[np.nonzero((ys>=0) & (ys<=shape[0]))] #making sure that the line detected is actually in the image
-                if len(inFrame)<reqLenIn: 
-                    #TODO remove steak
+                info = clip_line_to_field(self.image.shape, m=coef[0], c=coef[1])
+                if (not info['in_frame']) or (info['frame_length'] < reqLenIn * 0.25):
                     toDrop.append(i)
-                    print(f"Should remove {coef} as it isn't in the frame\n")
-        
-        newCoefs = np.delete(oldCoefs, toDrop, axis=0)
-        self.streak_coef = newCoefs
-
-
+        self.streak_coef = np.delete(oldCoefs, toDrop, axis=0)
 
     def scan_for_parallel_streaks(self, interestWidth:int,peakWidth:int = 1, plotting:bool=False, diagnosing:bool= False, saving:bool=False):
-        """Rotates and Scans horizontally for streaks (ble)
-        
-        Parameters
-        ----------
-            interestWidth: int, required
-            The search width around a Hough transform found peak to scan for other peaks. 
-
-            peakWidth: int, optional
-                The FWHM of the assumed Gaussian streaks. It is to be used to check the distance between peaks.
-                Default 1, suggested to be ~5
-
-            plotting: bool, optional
-                Decide to plot the outputs by setting True. Default False. Some of the on image plots are made elsewhere, so should probably remain False.
-            
-            diagnosing: bool, optional
-                Plot even more checks of the functionallity. Default False. These are not plots made elsewhere, but also not helpful when they are working as intended.
-            
-            saving: bool optional
-                If the figures should be saved
-        
-        Returns
-        -------
-            Nothing, but changes self.streak_coef
-        """
+        """Rotate and scan perpendicular to Hough streaks for parallel trains."""
 
         oldStreakCoefs = self.streak_coef
         xLen = self.image.shape[1]
@@ -1048,7 +1061,7 @@ class sat_killer():
                 ax3.plot(medVals)
                 # ax2.set(xlim=(cPrime-60,cPrime +60))
                 # ax3.axhline(mean + 5*sig, label=f"Detection lower limit, $\mu + 5\sigma$", ls=":", c="r")
-                ax3.axhline(mean + 4*sig, label=f"Detection lower limit, $\mu + 4\sigma$", ls=":", c="r")
+                ax3.axhline(mean + 4*sig, label=r"Detection lower limit, $\mu + 4\sigma$", ls=":", c="r")
                 ax3.vlines(np.round(oldStreakCoefs[:,1] *np.cos(theta) +offset,0).astype(int),0,np.nanmax(medVals)+10, label="Detected Satellites", colors="k")
                 # ax3.vlines(pPrime,0,255)
                 ax3.set(xlabel="Row", ylabel ="Median Intensity")
@@ -1118,271 +1131,207 @@ class sat_killer():
             #TODO Check if it needs to be done again.
             self._find_center() 
 
+    def _cross_profile_bins(self, theta, rho):
+        """
+        Cross-track median and robust scatter profile across ``self.unaltered_image``
+        for Hesse parameters ``(theta, rho)`` without mutating or zero-filling NaNs.
+        """
+        from .streak_detect import _group_median
+        img = np.asarray(getattr(self, 'unaltered_image', self.image), dtype=float)
+        ok = np.isfinite(img)
+        ny, nx = img.shape
+        half = int(np.ceil(np.hypot(ny, nx)/2.0)) + 2
+        nbins = 2*half + 1
+        if not ok.any():
+            return np.zeros(nbins), np.ones(nbins), half
+        yy, xx = np.indices(img.shape)
+        x0 = (nx - 1)/2.0; y0 = (ny - 1)/2.0
+        ar = np.radians(theta)
+        v = -(xx[ok] - x0)*np.sin(ar) + (yy[ok] - y0)*np.cos(ar)
+        b = np.clip(np.rint(v).astype(int) + half, 0, nbins - 1)
+        med, cnt = _group_median(b, img[ok], nbins)
+        # robust per-bin scatter via MAD
+        resid = np.abs(img[ok] - np.where(np.isfinite(med[b]), med[b], 0.0))
+        mad, _ = _group_median(b, resid, nbins)
+        std = np.where(cnt >= 5, np.maximum(1.4826*mad, 1e-6), np.nan)
+        med = np.where(cnt >= 5, med, np.nan)
+        cPrime = int(np.clip(int(round(rho + half)), 0, nbins - 1))
+        return med, std, cPrime, half
+
     def rotMax(self, coef):
-
-        """coef = [theta, c], with theta in *degrees* """
-
-        theta,c = coef
-
-        image = self.unaltered_image
-        
-        image[~np.isfinite(image)]=0
-
-        rotIm = ndimage.rotate(image, theta, cval=np.nan)
-        # rotIm = rotIm.astype(np.float64)
-        # rotIm[rotIm<=2] = np.nan
-
-        xLen = image.shape[1]
-        offset = np.sin(np.radians(theta))*xLen
-        if theta <0:
-            offset=0
-
-        cPrime = int(round(c *np.cos(np.radians(theta)) +offset,0)) 
-
-        # medVals = np.nanmedian(np.where(rotIm>2, rotIm, np.nan), axis=1)
-
-        rotIm[~np.isfinite(rotIm)]=0
-
-        medVals = np.nanmedian(rotIm, axis=1)
-        stdVals = np.nanstd(rotIm, axis=1)
-        cv=stdVals/medVals
-
-        if self.rotPlot: 
-
-            fig, ax = plt.subplots()
-            ax.plot(medVals)
-            ax.axvline(cPrime)
-
-            # fig2, ax2 = plt.subplots()
-            # ax2.imshow(rotIm, origin="lower")
-
-            return medVals, stdVals, cPrime, offset
-
-        try:
-            return -1 * medVals[cPrime]
-        except (IndexError, TypeError):
-            return 0
-
+        """Objective for cross-track peak refinement: ``coef = [theta_deg, rho_px]``."""
+        theta, rho = coef
+        medVals, stdVals, cPrime, half = self._cross_profile_bins(theta, rho)
+        if self.rotPlot:
+            if self.plot:
+                fig, ax = plt.subplots()
+                ax.plot(medVals)
+                ax.axvline(cPrime)
+            return medVals, stdVals, cPrime, half
+        val = medVals[cPrime]
+        return float(-val) if np.isfinite(val) else 0.0
 
     def gaussToOpt(self, xs, mu, sigma, a, k):
-        return a*np.exp(-(xs-mu)**2/(2*sigma**2)) +k #Gaussian profile +k for offset
+        return a*np.exp(-(xs-mu)**2/(2*sigma**2)) + k
 
-    def moffat1dToOpt(self, xs, x0, alpha, beta, k):
-        return ((beta-1)/(np.pi*(alpha**2)))*(1+(((xs-x0)**2)/(alpha**2)))**(-beta) +k #from astropy Moffat1D() +k for offset
+    def moffat1dToOpt(self, xs, x0, alpha, beta, a, k):
+        return a*((beta-1)/(np.pi*(alpha**2)))*(1+(((xs-x0)**2)/(alpha**2)))**(-beta) + k
 
     def opt_streak_params(self, degBound=2, cBound=4):
+        from .streak_detect import clip_line_to_field
         self.optParams = []
         self.streakLens = []
         self.streak_widths = []
-        for i in range(len(self.streak_coef)):
-            m = self.streak_coef[i,0]
-            c = self.streak_coef[i,1]
+        self._streak_hesse = []
+        prof = str(self.star_psf.psf_profile).lower()
+        ny, nx = self.image.shape
+        x0 = (nx - 1)/2.0; y0 = (ny - 1)/2.0
 
-            guessParams = [np.degrees(np.arctan(m)), c]
+        for i in range(len(self.streak_coef)):
+            info0 = self._line_geometry(i, valid=None)
+            theta0 = info0['angle']
+            rho0 = info0['rho']
 
             self.rotPlot = False
-
-            res = minimize(self.rotMax, guessParams, bounds = [(guessParams[0]-degBound, guessParams[0]+degBound), (guessParams[1]-cBound, guessParams[1]+cBound)], method='nelder-mead')
+            res = minimize(
+                self.rotMax,
+                [theta0, rho0],
+                bounds=[(theta0 - degBound, theta0 + degBound), (rho0 - cBound, rho0 + cBound)],
+                method='Nelder-Mead',
+            )
+            theta_opt = float(((res.x[0] + 90.0) % 180.0) - 90.0)
+            rho_opt = float(res.x[1])
+            if abs(res.x[0] - theta_opt) > 90.0:
+                rho_opt = -rho_opt
 
             self.rotPlot = True
-            medVals, stdVals, cPrime, offset = self.rotMax(res.x)
+            medVals, stdVals, cPrime, half = self.rotMax([theta_opt, rho_opt])
+            self.rotPlot = False
 
-            xVals = np.arange(medVals.shape[0])
-
+            xVals = np.arange(medVals.shape[0], dtype=float)
             fitHWidth = 15
+            lo = max(cPrime - fitHWidth, 0)
+            hi = min(cPrime + fitHWidth + 1, len(xVals))
+            rawX = xVals[lo:hi]
+            rawM = medVals[lo:hi]
+            rawS = stdVals[lo:hi]
+            ok = np.isfinite(rawM) & np.isfinite(rawS) & (rawS > 0)
+            if ok.sum() >= 6:
+                fitXVals = rawX[ok]
+                fitMedVals = rawM[ok]
+                s_floor = max(float(np.nanmedian(rawS[ok]))*0.1, 1e-6)
+                fitSigma = np.maximum(rawS[ok], s_floor)
+                guessK = float(np.nanmedian(fitMedVals))
+                peak = float(medVals[cPrime]) if np.isfinite(medVals[cPrime]) else float(np.nanmax(fitMedVals))
+                guessAmp = max(peak - guessK, s_floor)
 
-            fitXVals = xVals[cPrime-fitHWidth: cPrime+fitHWidth]
-            fitMedVals = medVals[cPrime-fitHWidth: cPrime+fitHWidth]
-            fitSigma = stdVals[cPrime-fitHWidth: cPrime+fitHWidth]
+                guessGauss = [float(cPrime), 2.0, guessAmp, guessK]
+                k_span = max(abs(guessK) + 3.0*guessAmp, 1.0)
+                boundsGauss = (
+                    [cPrime - 2.0, 0.5, 0.1*guessAmp, guessK - k_span],
+                    [cPrime + 2.0, 15.0, 5.0*guessAmp + 1.0, guessK + k_span],
+                )
+                try:
+                    popt, _ = curve_fit(self.gaussToOpt, fitXVals, fitMedVals, p0=guessGauss, sigma=fitSigma, bounds=boundsGauss)
+                except (RuntimeError, ValueError):
+                    popt = np.array(guessGauss, dtype=float)
 
-            guessAmp = medVals[cPrime]
-            guessK = np.nanmean(medVals[np.nonzero(medVals)])
+                r = fitMedVals - self.gaussToOpt(fitXVals, *popt)
+                chisq = float(np.sum((r/fitSigma)**2))
+                p = len(popt); n = len(fitMedVals)
+                aic = chisq + 2*p + (2*p*(p+1))/max(n - p - 1, 1)
 
-            guessGauss = [cPrime, 2, guessAmp, guessK] #[mu, sigma, a, k]
+                ampM0 = max(guessAmp*np.pi*4.0, s_floor)
+                guessMoffat = [float(cPrime), 2.0, 2.5, ampM0, guessK]
+                boundsMoffat = (
+                    [cPrime - 2.0, 0.3, 1.05, 0.05*ampM0, guessK - k_span],
+                    [cPrime + 2.0, 15.0, 10.0, 10.0*ampM0 + 1.0, guessK + k_span],
+                )
+                try:
+                    poptM, _ = curve_fit(self.moffat1dToOpt, fitXVals, fitMedVals, p0=guessMoffat, sigma=fitSigma, bounds=boundsMoffat)
+                except (RuntimeError, ValueError):
+                    poptM = np.array(guessMoffat, dtype=float)
 
-            boundsGauss = ([cPrime-0.5,1,2*guessAmp/3,guessK-1],[cPrime+0.5,15,3*guessAmp/2 if guessAmp !=0 else 0.1,guessK+1]) #! conditional to try and stop 0 amp throwing error.
+                rM = fitMedVals - self.moffat1dToOpt(fitXVals, *poptM)
+                chisqM = float(np.sum((rM/fitSigma)**2))
+                pM = len(poptM)
+                aicM = chisqM + 2*pM + (2*pM*(pM+1))/max(n - pM - 1, 1)
+            else:
+                fitXVals = np.array([cPrime - 1.0, float(cPrime), cPrime + 1.0])
+                fitMedVals = np.zeros(3); fitSigma = np.ones(3)
+                popt = np.array([float(cPrime), float(getattr(self.star_psf, 'stddev', 2.0)), 1.0, 0.0])
+                poptM = np.array([float(cPrime), float(getattr(self.star_psf, 'alpha', 2.5)),
+                                  max(float(getattr(self.star_psf, 'beta', 2.5)), 1.1), 1.0, 0.0])
+                aic = np.nan; aicM = np.nan
 
-            try:
-                popt, pcov = curve_fit(self.gaussToOpt, fitXVals, fitMedVals, p0=guessGauss, sigma=fitSigma, bounds=boundsGauss)
-            except (RuntimeError, ValueError):
-                popt = guessGauss
-                pcov = np.zeros((4, 4))
+            if 'moffat' in prof:
+                thisoptParams = [float(poptM[1]), float(poptM[2])]
+                rho_final = float(poptM[0] - half)
+            else:
+                thisoptParams = [float(popt[1])]
+                rho_final = float(popt[0] - half)
 
-            r = fitMedVals - self.gaussToOpt(fitXVals, *popt)
-            chisq = np.sum((r/fitSigma)**2)
-            p = len(popt)
-            n = len(fitMedVals)
-            aic = chisq + 2*p + (2*p*(p+1))/(n-p-1)
-
-            guessMoffat = [cPrime, 2, 2, guessK]
-            boundsMoffat = ([cPrime-0.5,0,0,guessK-1],[cPrime+0.5,5,5,guessK+1])
-            try:
-                poptM, pcovM = curve_fit(self.moffat1dToOpt, fitXVals, fitMedVals, p0=guessMoffat, sigma=fitSigma, bounds=boundsMoffat)
-            except (RuntimeError, ValueError):
-                poptM = guessMoffat
-                pcovM = np.zeros((4, 4))
-
-            rM = fitMedVals - self.moffat1dToOpt(fitXVals, *poptM)
-            chisqM = np.sum((rM/fitSigma)**2)
-            pM = len(poptM)
-            aicM = chisqM + 2*pM + (2*pM*(pM+1))/(n-pM-1)
-
-
-            fig, ax = plt.subplots()
-
-            ax.imshow(self.unaltered_image, origin = "lower",cmap="gray")
-
-            xs = np.arange(0,self.unaltered_image.shape[1]+1, dtype=int)
-
-            ax.plot(xs, m*xs+c, ls="--")
-
-            newCoef = [np.tan(np.radians(res.x[0])),res.x[1]]
-
-            ys = newCoef[0]*xs+ newCoef[1]
-            ys = (ys+0.5).astype(int)
-            # print("Trying to find distance")
-
-            # ind = (ys >= 0) & (ys <= self.image.shape[0])
-
-            # xs=xs[ind]
-            # ys=ys[ind]
-
-
-            # lc = self.image[ys, xs] 
-            # goodInds = np.where(lc>2.0)
-            # lc = lc[goodInds]
-            # xs=xs[goodInds]
-            # ys=ys[goodInds]
-
-            # #? distPx = lc.shape[0]
-            # #coordStart = skycoord(xs[0], ys[0])
-            # #coordEnd = skycoord(xs[-1], ys[-1])
-            # #distRad = coordStart.seperation(coordEnd).rad
-
-
-            # y2 = np.abs(ys[-1]-ys[0])**2 #squared len in px^2
-            # x2 = np.abs(xs[-1]-xs[0])**2 #px^2
-
-            # print(x2, y2)
-
-
-            # xlenPx = self.image.shape[1] #px/arcmin as 1'x1' FOV #! this assumes pos angle of 0
-            # ylenPx = self.image.shape[0] #px/arcmin
-
-            # x2 /=xlenPx**2 #arcmin
-            # y2 /=ylenPx**2 #arcmin
-
-            # print(x2, y2)
-
-            # distArcmin = np.sqrt(x2+y2)
-
-            # distRad = distArcmin*(np.pi/(60*180))
-
-            # print(f"Angle in image is {distRad} Radians")
-
-
-
-            # self.streakLens.append(distRad)
-
-
-
-            ax.plot(xs, ys,ls=":")
-
-            ax.set(xlim=(0,self.image.shape[1]), ylim=(0,self.image.shape[0]))
-
-
-
-            fig1, ax1 = plt.subplots()
-            ax1.imshow(self.image, origin = "lower",cmap="gray")
-            ax1.plot(xs, m*xs+c, ls="--", label="Old Streak")
-            ax1.plot(xs, newCoef[0]*xs+ newCoef[1],ls=":",label="New Streak")
-            ax1.set(xlim=(0,self.image.shape[1]), ylim=(0,self.image.shape[0]))
-            ax1.legend()
-
-            fig2, ax2 = plt.subplots(figsize=(12,6))
-
-            modelPlotX = np.linspace(fitXVals[0], fitXVals[-1],1000)
-
-            ax2.errorbar(xVals, medVals, stdVals, fmt="o", label="Medians")
-            # ax2.plot(medVals)
-            ax2.axvline(cPrime, ls=":",c="k", label=f"c\'")
-            ax2.plot(modelPlotX, self.gaussToOpt(modelPlotX, *popt), label=f"Gaussian \n{[f'{val:.2e}' for val in popt]} \nAIC={aic:.2f}", c="tab:orange")
-
-            ax2.plot(modelPlotX, self.moffat1dToOpt(modelPlotX, *poptM), label=f"Moffat \n{[f'{val:.2e}' for val in poptM]} \nAIC={aicM:.2f}", c="tab:green")
-
-            ax2.set(xlim=(fitXVals[0]-1, fitXVals[-1]+1),ylim=(-1, np.max([1.3*medVals[cPrime],1])), xlabel=f"Row (Rotated to \' frame)", ylabel="Median Flux")
-
-            ax2.legend()
-            
-            if self.savename is not None:
-                fig2.savefig(f"{self.savename}psf_fit_medians_sat{i+1}.png")
-
-            # kill
-
-
-            # self.gaussParams = popt
-            # self.moffatParams = poptM
-
-            #TODO calculate these ones.
-            #! might have to depend on profile, as x, y could be propto mu or x0
-            # length = 1
-
-            # inImageIndex = (ys>=0) & (ys<=self.image.shape[0]) 
-            # xx = xs[inImageIndex]
-            # yy = ys[inImageIndex]
-
-            # lenght = np.sqrt((xx[0]-xx[-1])**2 + (yy[0] - yy[-1])**2)
-
-            # x_source = 0
-            # y_source = 0
-
-            if self.star_psf.psf_profile == 'moffat_sat':
-                thisoptParams = [poptM[1],poptM[2]]#, length, res.x[0],x_source,y_source] #right len for moffat [alpha, beta#, length, angle, x_source, y_source]
-                newCoef[1] = (poptM[0]-offset)/np.cos(np.arctan(newCoef[0])) #change +c to be from what was found to be peak of distribution
-
-            elif self.star_psf.psf_profile == 'gaussian':
-                thisoptParams = [popt[1]]#, length, res.x[0],x_source,y_source] #right len for gaussian [stddev#, length, angle, x_source, y_source]
-                newCoef[1] = (popt[0]-offset)/np.cos(np.arctan(newCoef[0]))
-
-            self.streak_coef[i,0] = newCoef[0]
-            self.streak_coef[i,1] = newCoef[1]
+            upd = clip_line_to_field((ny, nx), angle=theta_opt, rho=rho_final)
+            self._streak_hesse.append((upd['angle'], upd['rho']))
+            self.streak_coef[i, 0] = upd['m']
+            self.streak_coef[i, 1] = upd['c']
             self.optParams.append(thisoptParams)
-            self.streak_widths.append(popt[1])
-        # kill
+            self.streak_widths.append(float(popt[1]))
 
+            out_med = self._save_fig_path(f'psf_fit_medians_sat{i+1}.png')
+            if self.plot or out_med is not None:
+                fig2, ax2 = plt.subplots(figsize=(12, 6))
+                modelPlotX = np.linspace(fitXVals[0], fitXVals[-1], 400)
+                ax2.errorbar(fitXVals, fitMedVals, fitSigma, fmt='o', label='Medians')
+                ax2.axvline(cPrime, ls=':', c='k', label="c'")
+                ax2.plot(modelPlotX, self.gaussToOpt(modelPlotX, *popt), label=f'Gaussian AIC={aic:.1f}', c='royalblue')
+                ax2.plot(modelPlotX, self.moffat1dToOpt(modelPlotX, *poptM), label=f'Moffat AIC={aicM:.1f}', c='seagreen')
+                ax2.set(xlabel='Perpendicular bin (px)', ylabel='Median flux')
+                ax2.legend()
+                if out_med is not None:
+                    fig2.savefig(out_med)
 
+    def _init_opt_from_radon(self):
+        """Initialise PSF parameters directly from Radon detections when ``fit_profile`` will refine them."""
+        self.optParams = []
+        self.streak_widths = []
+        self._streak_hesse = []
+        prof = str(self.star_psf.psf_profile).lower()
+        for info in self.streak_info:
+            sig = max(float(info.get('width', 3.5))/2.3548, 0.6)
+            if 'moffat' in prof:
+                beta = max(float(getattr(self.star_psf, 'beta', 2.5)), 1.2)
+                alpha = max(sig/np.sqrt(max(2**(1.0/beta) - 1.0, 0.05)), 0.5)
+                self.optParams.append([alpha, beta])
+            else:
+                self.optParams.append([sig])
+            self.streak_widths.append(sig)
+            self._streak_hesse.append((float(info['angle']), float(info['rho'])))
 
     def __detection_funcs(self,threshold:float):
         """
-        Calls the functions needed for satellite detection in order. The image thershold is set, then the image is dilated to this threshold. Edges and lines are detected with Canny detection and a Hough transform. These lines are then matched if there are multiple of them. If there have been streaks detected, the image is scanned for parallel streaks that have been grouped together as one, and these streaks are then validated for low variation and stellar strings. Streaks that survive these checks are then plotted onto the image. (rri/ble)
-        
-        Parameters
-        ----------
-            threshold: float, required 
-                This value is used as the number of standard deviations (sigma) that is added to the mean of the image. This sum is then set as self.threshold 
-        
-        Returns
-        -------
-            Nothing, but sets many self. variable as it goes, importantly self.streak_coef (2,n ndarray[Floats]) and self.satellite (bool)
+        Run the configured streak detector ('radon' or 'hough') and populate ``self.streak_coef``.
         """
-        
         if self.detector == 'radon':
-            # test every line through the image directly; far more sensitive
-            # than thresholding pixels, and it separates parallel streaks itself
             from .streak_detect import find_streaks, streak_coefficients
-            img = getattr(self,'unaltered_image',self.image)
+            img = getattr(self, 'unaltered_image', self.image)
             cube = self.cube if (self.cube is not None and np.ndim(self.cube) == 3) else None
-            self.streak_info = find_streaks(img,nsigma=self.detect_sigma,cube=cube,grid_angle=self.grid_angle)
+            self.streak_info = find_streaks(img, nsigma=self.detect_sigma, cube=cube, grid_angle=self.grid_angle)
             self.streak_coef = streak_coefficients(self.streak_info)
             self.lines = []
             if len(self.streak_coef) > 0:
-                self.opt_streak_params()
+                if self.fit_profile:
+                    self._init_opt_from_radon()
+                else:
+                    self.opt_streak_params()
                 self._find_center()
                 if len(self.streak_coef) > 0:
                     self.make_mask()
-                    self.plot_lines()
-                    if self.savename is not None:
-                        plt.savefig(self.savename)
+                    out_lines = self._save_fig_path('sat_lines.png')
+                    if self.plot or out_lines is not None:
+                        self.plot_lines()
+                        if out_lines is not None:
+                            plt.savefig(out_lines)
             self._detected()
             return
         self._set_threshold(threshold)
@@ -1390,55 +1339,29 @@ class sat_killer():
         self._edges()
         self._lines()
         if len(self.lines) > 1:
-            self._match_lines(close=5,minlines=0)            
-            self._match_lines(close=60,minlines=1)
-        if len(self.streak_coef) > 0:           
-            self.scan_for_parallel_streaks(interestWidth=100, peakWidth=5, diagnosing=False, plotting=False, saving=False)  
-            
-            # print(f"after scan {self.streak_coef}")          
-            self.__lc_variation_test(variation_frac=0.3) #* trial with higher frac was sucessful
-            #* now consistent. No extra _tpl combined quicklooks without the same streak in a _pst single cube one
-            # print(f"after variation{self.streak_coef}") 
-            self.__lc_stars_vetting()  #! would throw out sats 
-            # #*Had to change this too
-            # print(f"after vetting {self.streak_coef}") 
-
+            self._match_lines(close=5, minlines=0)
+            self._match_lines(close=60, minlines=1)
+        if len(self.streak_coef) > 0:
+            self.scan_for_parallel_streaks(interestWidth=100, peakWidth=5, diagnosing=False, plotting=False, saving=False)
+            self.__lc_variation_test(variation_frac=0.3)
+            self.__lc_stars_vetting()
             self.opt_streak_params()
-
-            self._find_center() #! need to go here to update satcat after the vetting
-
-            # kill
-
+            self._find_center()
             if len(self.streak_coef) > 0:
                 self.make_mask()
-                self.plot_lines()
-                if self.savename is not None:
-                    plt.savefig(self.savename)
+                out_lines = self._save_fig_path('sat_lines.png')
+                if self.plot or out_lines is not None:
+                    self.plot_lines()
+                    if out_lines is not None:
+                        plt.savefig(out_lines)
         self._detected()
-
-
 
     def quick_detection(self,image,threshold:float=3,savename:str|None=None):
         """
-        Runs the satellite detection on just an image, without needing a full datacube. If no satellites are detected, it runs again at a higher threshold (rri)
-
-        Parameters
-        ----------
-            image: Arraylike, required
-                The image that is potentially contaminated with satellite streaks
-            
-            threshold: float, optional
-                This value is used as the number of standard deviations (sigma) that is added to the mean of the image. This sum is then set as self.threshold. Default is 3 
-            
-            savename str | None, optional
-                The path/to/file/name to save any plots made during the run. Default is None, needs to be given if saving figures is desired.
-        
-        Returns
-        -------
-            Nothing
+        Run satellite detection on a 2D image without a datacube.
         """
-        self.image = image
-        self.unaltered_image = image
+        self.image = np.array(image, dtype=float, copy=True)
+        self.unaltered_image = np.array(image, dtype=float, copy=True)
         self.savename = savename
         self.__detection_funcs(threshold)
         if (threshold < 10) & (self.sat_num == 0):
@@ -1491,22 +1414,26 @@ class sat_killer():
 
     def save_specs(self,savepath='.',spatial=False):
         """
-        Save the extracted satellite spectra to disk as NumPy ``.npy`` files.
+        Save the extracted satellite spectra and trail geometry metadata to disk.
 
-        Each spectrum is saved as a two-column array of (wavelength, flux) to
-        ``<savepath>/sat_N.npy``, where N is the one-based satellite index.
-
-        Parameters
-        ----------
-        savepath : str, optional
-            Directory to save the spectrum files. Default is ``'.'``.
-        spatial : bool, optional
-            Reserved for future use; currently unused. Default is False.
+        Writes ``sat_N.npy`` (columns: wavelength, flux, flux_err when available,
+        or 2-column ``(wavelength, flux)`` with ``sat_N_err.npy`` alongside for
+        backward compatibility) and ``sat_summary.csv`` recording each streak's
+        fitted position, angle, and modelled/valid lengths in pixels.
         """
+        out_dir = savepath if savepath else '.'
+        os.makedirs(out_dir, exist_ok=True)
+        lam = np.arange(self.sat_fluxes.shape[1], dtype=float) if self.wavelength is None else np.asarray(self.wavelength, dtype=float)
+        errs = getattr(self, 'sat_flux_errs', None)
         for i in range(len(self.sat_fluxes)):
-            save = np.array([self.wavelength,self.sat_fluxes[i]]).T
-            # np.save(savepath + f'sat_{i+1}.png',save) #* Doesn't need the .png on the end
-            np.save(savepath + f'sat_{i+1}',save) 
-            ser = getattr(self,'sat_series',[None]*len(self.sat_fluxes))[i]
+            save = np.array([lam, self.sat_fluxes[i]]).T
+            np.save(os.path.join(out_dir, f'sat_{i+1}'), save)
+            if errs is not None and i < len(errs) and errs[i] is not None:
+                np.save(os.path.join(out_dir, f'sat_{i+1}_err'), np.array([lam, errs[i]]).T)
+            ser = getattr(self, 'sat_series', [None]*len(self.sat_fluxes))[i]
             if ser is not None:
-                np.savez(savepath + f'sat_{i+1}_series',wavelength=self.wavelength,**ser)
+                np.savez(os.path.join(out_dir, f'sat_{i+1}_series'), wavelength=lam, **ser)
+        if hasattr(self, 'satcat') and self.satcat is not None and len(self.satcat) > 0:
+            summary = self.satcat.copy()
+            summary.insert(0, 'streak', np.arange(1, len(summary) + 1))
+            summary.to_csv(os.path.join(out_dir, 'sat_summary.csv'), index=False)
